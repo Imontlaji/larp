@@ -358,6 +358,10 @@ pub fn track(
     // On Windows AMD RDNA 1 (`LARP_PS_KEEP_WATERFALL`), keep the console's own
     // bounded waterfall loops in pixel shaders so `amdxc64.dll` never emits a
     // WQM waterfall loop for `createHandleFromHeap(..., nonUniformIndex=true)`.
+    // Note: keeping the per-lane loop means implicit-LOD texture samples run
+    // inside a loop where other lanes of the quad may already have exited; by
+    // strict DXIL rules screen-space derivatives are undefined there, though
+    // the Windows RDNA 1 driver handles it in practice and avoids the hang.
     if !(stage == HwStage::Ps && crate::emit::ps_keep_waterfall_enabled()) {
         for (block, (accesses, mut reads, loads)) in offset_at {
             reads.sort_unstable();

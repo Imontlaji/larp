@@ -3008,17 +3008,23 @@ fn required_shader_caps_covers_all_probe_combinations() {
 #[cfg(test)]
 #[test]
 fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
-    for is_amd in [false, true] {
-        for wine in [false, true] {
-            for missing_barycentrics in [false, true] {
-                let expected = is_amd && !wine && missing_barycentrics;
-                assert_eq!(
-                    ps_keep_waterfall_default_for(is_amd, wine, missing_barycentrics),
-                    expected,
-                    "is_amd={is_amd} wine={wine} missing_barycentrics={missing_barycentrics}"
-                );
-            }
-        }
+    let cases = [
+        // (is_amd, wine, missing_barycentrics, expected)
+        (false, false, false, false), // Windows NVIDIA/Intel with barycentrics
+        (false, false, true, false),  // Windows NVIDIA/Intel without barycentrics (e.g. Pascal)
+        (false, true, false, false),  // Linux/Wine NVIDIA/Intel with barycentrics
+        (false, true, true, false),   // Linux/Wine NVIDIA/Intel without barycentrics
+        (true, false, false, false),  // Windows AMD RDNA 2+ (native barycentrics)
+        (true, false, true, true),    // Windows AMD RDNA 1 (RX 5000) — only case enabled
+        (true, true, false, false),   // Linux/Wine AMD RDNA 2+ (RADV)
+        (true, true, true, false),    // Linux/Wine AMD RDNA 1 (RADV)
+    ];
+    for (is_amd, wine, missing_barycentrics, expected) in cases {
+        assert_eq!(
+            ps_keep_waterfall_default_for(is_amd, wine, missing_barycentrics),
+            expected,
+            "is_amd={is_amd} wine={wine} missing_barycentrics={missing_barycentrics}"
+        );
     }
 }
 
