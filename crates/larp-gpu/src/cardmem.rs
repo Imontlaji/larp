@@ -260,6 +260,12 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
+/// Read-only headroom check against the 80% card budget without mutating `PLACED_SINCE`.
+pub(crate) fn has_card_headroom(bytes: u64) -> bool {
+    let Some(f) = figures() else { return true };
+    f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
@@ -277,7 +283,13 @@ pub(crate) fn share_pool() -> bool {
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     ASKED.unwrap_or_else(|| match BY_BUDGET.get() {
         Some(&share) => share,
-        None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
+        None => {
+            if crate::host::is_uma_if_ready() {
+                *BY_BUDGET.get_or_init(|| true)
+            } else {
+                figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER))
+            }
+        }
     })
 }
 

@@ -1,5 +1,27 @@
 # LarpCity (`larp`)
 
+## RDNA 1 ambient lighting test
+
+**This fork is still in development. A complete start-to-finish playthrough
+has not been verified.** Testing so far covers selected Chapter 3 gameplay
+on an RX 5700 XT. Later missions, cutscene transitions, and longer sessions
+still need testing.
+
+The Windows x64 update is based on Imontlaji's RDNA 1 Test3. It adds an
+experimental ambient-lighting pass for cards without hardware ray tracing,
+improves warm startup, and leaves frame generation adjustable in F10.
+
+1. Start from a working [Imontlaji Test3 installation](https://github.com/Imontlaji/larp/releases/tag/v1.3.1-rdna1-win-test3).
+2. Extract the Windows update from [this fork's releases](https://github.com/Ayhamster/larp-rdna-1/releases)
+   into your existing `Larp` folder. Keep your `data` and `cache` folders.
+3. Run `series-s-ambient.cmd`. Run `series-s-quality.cmd` for the same
+   preset with the ambient fill disabled.
+
+Both launchers use FSR Balanced, a modest shadow lift, and a 2,650 MB
+streaming budget when `options.ini` leaves it at default. The title keeps
+its own save and F10 settings. The ambient pass is adapted from
+[LumeGX-RDNA1](https://github.com/gabztoo/LumeGX-RDNA1/tree/dfe2d841adb0f85d9961e7781dc234a76c276653).
+
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
@@ -29,6 +51,7 @@ developer or publisher.
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
+| **[Frame Generation](docs/frame-generation.md)** | Which generator works on which card, and the OptiScaler + MFG Unlocker setup for RTX 20/30 (2x–6x; method by maraciuca and ProcyonVan) |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
 
 ---
@@ -120,21 +143,6 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 - **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
 
 ---
-
-### Quick-Reference Controls & Hotkeys
-
-| Key | Action |
-|---|---|
-| `F10` | Open in-game Settings, Language & live Controls editor |
-| `F7` | Toggle First-Person camera view |
-| `Backspace` | Open MFG Unlocker multiplier menu (when `LARP_MFG_UNLOCKER=1`) |
-
-### Common Issues & Quick Fixes
-
-- **Game fails to launch (`MSVCP140.dll` / `VCRUNTIME140.dll` missing):** Install the [Visual C++ 2015–2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
-- **Black 3D screen on NVIDIA (`series-s`):** Ensure the `dlss\` folder is present next to `larp.exe` (or set `LARP_UPSCALER=dlss` with `LARP_DLSS_PATH`).
-- **Slow cold shader compilation / stutter:** Add a Windows Defender exclusion for your pipeline cache directory (`LARP_PIPELINE_CACHE_DIR`), or use the optional Defender cache exclusion `.bat` included in the release.
-
 
 ## Building from Source
 

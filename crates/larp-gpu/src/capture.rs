@@ -19,12 +19,6 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
-/// Whether frames are captured (`LARP_CAPTURE` names a folder): without
-/// it the capture key has nothing to do, so input leaves the key alone.
-pub fn on() -> bool {
-    folder().is_some()
-}
-
 /// The frame asked for on demand ([`listed`]), `u64::MAX` for none.
 static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
@@ -52,15 +46,17 @@ fn on_demand(frame: u64) -> bool {
 /// ahead of the one that shows them (of the 142 lists a world frame sent
 /// between two presents, 93 were recorded before the first), so one
 /// stretch holds from a tenth of a frame's operations to nearly all. The
-/// stretch in hand is not taken: part of it is over.
-pub fn key() {
+/// stretch in hand is not taken: part of it is over. The frame asked for (its picture is
+/// `frame-<n>.png`), 0 without a capture folder.
+pub fn key() -> u64 {
     if folder().is_none() {
         tracing::warn!("capture key: no capture folder (LARP_CAPTURE; CAPTURE=1 at the launch); nothing captured");
-        return;
+        return 0;
     }
     let frame = crate::queue::presented() + 3;
     NOW.store(frame, std::sync::atomic::Ordering::Relaxed);
     tracing::debug!(frame, "capture key: this frame is captured with its targets");
+    frame
 }
 
 /// The capture that what is recorded now belongs to, `window` being the
@@ -463,10 +459,13 @@ static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::Hos
 #[cfg(feature = "diagnostics")]
 fn dumped(window: u64) -> bool {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // `LARP_CAPTURE_FRAME_ONLY`: a `now` capture saves the presented frame only, no targets.
+    static FRAME_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // `recorded` first: its `listed` is what finds the file.
     recorded(window).is_some_and(|frame| {
         folder().is_some()
-            && (on_demand(frame) || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
+            && ((on_demand(frame) && !*FRAME_ONLY.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_FRAME_ONLY")))
+                || *ALL.get_or_init(|| larp_core::switch::on("LARP_DUMP_TARGETS")))
     })
 }
 

@@ -519,3 +519,41 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+/// Pins a blob's name on disk, root signature and static sampler places
+/// included: a change renames every cached pipeline, compiled once more.
+#[test]
+fn a_blob_name_is_its_parts_hashed() {
+    let root = b"serialized root signature";
+    let places = [
+        b"sampler places".as_slice(),
+        &3u32.to_le_bytes(),
+        &0u32.to_le_bytes(),
+    ]
+    .concat();
+    let places = super::super::samplers::Places::of(places);
+    let name = name("compute", root, &places, &[b"dxil"], "state");
+    assert_eq!(name, "d614f05c94c4ccf8a59f1f9ebd83b4e8");
+}
+
+#[test]
+fn warm_index_only_contains_complete_looking_files_in_this_cache_scope() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let entries = store.entries.as_deref().unwrap();
+    let valid = path_of(entries, PSO);
+    fs::create_dir_all(valid.parent().unwrap()).unwrap();
+    let mut bytes = header(BLOB_A).to_vec();
+    bytes.extend_from_slice(BLOB_A);
+    fs::write(&valid, &bytes).unwrap();
+    let short = "0123456789abcdef0123456789abcdee";
+    fs::write(path_of(entries, short), [0; HEADER]).unwrap();
+    fs::write(valid.with_extension("123.tmp"), &bytes).unwrap();
+    let other_scope = disk(&scratch.0, WindowsIdentity { driver: A.driver + 1, ..A });
+    let foreign = "1123456789abcdef0123456789abcdef";
+    let foreign_path = path_of(other_scope.entries.as_deref().unwrap(), foreign);
+    fs::create_dir_all(foreign_path.parent().unwrap()).unwrap();
+    fs::write(foreign_path, &bytes).unwrap();
+
+    assert_eq!(index_existing_blobs(entries), HashSet::from([PSO.to_owned()]));
+}

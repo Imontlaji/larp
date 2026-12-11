@@ -71,8 +71,28 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        // for them then), whether AMD BVH atomic fences are active, and the
+        // switches whose default differs under Wine (`LARP_LOOP_EXIT`,
+        // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
+        // the environment says. And the NVIDIA float forms (`LARP_HOST_FLOAT`),
+        // which are 0 on any other host.
+        hash.update(&[
+            u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::bvh_fences_enabled()),
+            u8::from(larp_shader::emit::heap_first_lane_enabled()),
+            u8::from(larp_shader::emit::coherent_views_enabled()),
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::join_edges()),
+        ]);
+        // And whether functions return from one block (under Wine).
+        hash.update(&[u8::from(larp_shader::emit::single_return())]);
+        // And whether pixel programs read barycentrics from inputs of ours.
+        hash.update(&[u8::from(larp_shader::emit::barycentrics_emulated())]);
+        if larp_shader::emit::ps_keep_waterfall_enabled() {
+            hash.update(b"ps_keep_waterfall");
+        }
+        hash.update(&[u8::from(larp_shader::emit::lane_pairs_everywhere())]);
+        hash.update(&[u8::from(larp_shader::emit::movrels_chain())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
@@ -86,6 +106,14 @@ fn build() -> &'static [u8; 32] {
             if let Some(value) = std::env::var_os(name) {
                 hash.update(value.as_encoded_bytes());
             }
+            hash.update(&[0]);
+        }
+        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
+        // included (the host device is made by now, as for the fences above): nothing when
+        // it takes no program, so the keys of other hosts stay as they were.
+        if let Some(value) = larp_shader::emit::no_live_quads_key() {
+            hash.update(b"LARP_NO_LIVE_QUADS=");
+            hash.update(value.as_bytes());
             hash.update(&[0]);
         }
         // And which clean-up passes ran over the translated code.
@@ -107,6 +135,21 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// A mesh program lowered to compute for hosts without mesh shaders
+/// (`larp_shader::emit::translate_mesh_emulated`), from the cache when there is one: an entry
+/// of its own, beside the program's translation.
+pub(crate) fn host_shader_mesh_emu(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_emulated(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-emu.dxil", translate)
+}
+
+/// The mesh program as the index-only compute step of the mesh vertex mode
+/// (`larp_shader::emit::translate_mesh_index_only`), an entry of its own.
+pub(crate) fn host_shader_mesh_io(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_index_only(c).map_err(|e| e.to_string());
+    translation(container, "shader-mesh-io.dxil", translate)
 }
 
 fn translation(
@@ -318,6 +361,31 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, u32::from(slot));
         word(&mut out, entry);
     }
+    word(&mut out, u32::from(s.mesh_emu.is_some()));
+    if let Some(m) = &s.mesh_emu {
+        for v in [m.threads, m.max_vertices, m.max_primitives, m.vertex_dwords, m.prim_dwords, u32::from(m.reads_group_id)] {
+            word(&mut out, v);
+        }
+        for outputs in [&m.vertex_outputs, &m.prim_outputs] {
+            word(&mut out, outputs.len() as u32);
+            for o in outputs {
+                word(&mut out, o.name.len() as u32);
+                out.extend(o.name.as_bytes());
+                for v in [
+                    o.index,
+                    u32::from(o.kind),
+                    u32::from(o.comp),
+                    u32::from(o.interp),
+                    o.row.unwrap_or(u32::MAX),
+                    u32::from(o.col),
+                    u32::from(o.cols),
+                    o.dword_offset,
+                ] {
+                    word(&mut out, v);
+                }
+            }
+        }
+    }
     out
 }
 
@@ -403,6 +471,36 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     for _ in 0..n {
         slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let mesh_emu = if r.word()? != 0 {
+        let [threads, max_vertices, max_primitives, vertex_dwords, prim_dwords, reads] =
+            [r.word()?, r.word()?, r.word()?, r.word()?, r.word()?, r.word()?];
+        let mut lists = [Vec::new(), Vec::new()];
+        for list in &mut lists {
+            let n = r.word()? as usize;
+            for _ in 0..n.min(4096) {
+                let name = String::from_utf8(r.list()?).ok()?;
+                let index = r.word()?;
+                let [kind, comp, interp] = [r.word()?, r.word()?, r.word()?].map(|v| v as u8);
+                let row = Some(r.word()?).filter(|&v| v != u32::MAX);
+                let [col, cols] = [r.word()?, r.word()?].map(|v| v as u8);
+                let dword_offset = r.word()?;
+                list.push(larp_shader::emit::MeshOutput { name, index, kind, comp, interp, row, col, cols, dword_offset });
+            }
+        }
+        let [vertex_outputs, prim_outputs] = lists;
+        Some(larp_shader::emit::MeshEmu {
+            threads,
+            max_vertices,
+            max_primitives,
+            vertex_dwords,
+            prim_dwords,
+            reads_group_id: reads != 0,
+            vertex_outputs,
+            prim_outputs,
+        })
+    } else {
+        None
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -418,6 +516,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         lds_meetings,
         constant_reads,
         slot_views,
+        mesh_emu,
     })
 }
 
@@ -495,6 +594,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             lds_meetings: [0, 0],
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
+            mesh_emu: None,
         }
     };
 

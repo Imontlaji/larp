@@ -78,6 +78,13 @@ lto = "thin"
 [profile.diag]
 inherits = "release"
 
+# makwa's build: `diag` with whole-program optimisation, for the i7-5820K only (`target-cpu=haswell`
+# comes from tools/linux/build.sh diag-hsw, in its own target folder so the other builds keep theirs).
+[profile.diag-hsw]
+inherits = "diag"
+lto = "fat"
+codegen-units = 1
+
 # The profiling build: release code generation plus the `tracy` feature
 # (`cargo build --profile tracy -p larp --features tracy`), in its own
 # folder beside release and diag.

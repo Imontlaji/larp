@@ -16,7 +16,7 @@ use std::ffi::c_void;
 use std::ops::Deref;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,7 @@ mod haptics;
 mod taps;
 mod playstation;
 mod ps5_trigger;
+mod record;
 mod script;
 mod sdl;
 mod stats;
@@ -251,58 +252,6 @@ impl PadState {
     }
 }
 
-/// The kind of device the player used last, for prompts that follow it
-/// (`LARP_PROMPTS=auto`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LastInput {
-    /// A key, a mouse button or a mouse movement.
-    KeyboardMouse,
-    /// A host pad read through XInput or SDL, which do not say what it is.
-    Pad,
-    /// A DualSense or DualShock 4 read over native HID.
-    PlayStationPad,
-}
-
-/// [`LastInput`] as a number; 0 until anything is used.
-static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-impl LastInput {
-    const fn code(self) -> u8 {
-        match self {
-            Self::KeyboardMouse => 1,
-            Self::Pad => 2,
-            Self::PlayStationPad => 3,
-        }
-    }
-
-    const fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(Self::KeyboardMouse),
-            2 => Some(Self::Pad),
-            3 => Some(Self::PlayStationPad),
-            _ => None,
-        }
-    }
-}
-
-fn note_input(input: LastInput) {
-    LAST_INPUT.store(input.code(), Ordering::Relaxed);
-}
-
-/// The kind of device the player used last; `None` until any is used.
-pub fn last_input() -> Option<LastInput> {
-    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
-}
-
-#[cfg(test)]
-#[test]
-fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
-        assert_eq!(LastInput::from_code(input.code()), Some(input));
-    }
-    assert_eq!(LastInput::from_code(0), None);
-}
-
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -403,9 +352,6 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
-        if pad.pressed() {
-            note_input(LastInput::Pad);
-        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -434,6 +380,11 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 trait Source: Send {
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// The main loop's boundary `n` under `LARP_FIXED_CLOCK` (`super::clock`), on the title's
+    /// main thread: whether the source changed, so that a reading is to be made now.
+    fn main_loop(&mut self, _n: u64) -> bool {
+        false
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// What sets a pad's motor speeds on the host (slot; low frequency,
@@ -495,40 +446,16 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
-/// The diagnostics keys: F7 (frame capture), F8 (pass recorder).
-#[cfg(any(test, feature = "diagnostics"))]
-const RECORD_KEYS: [u8; 2] = [0x76, 0x77];
-
-/// The keys left once the diagnostics keys in use (`taken`, in the order
-/// of [`RECORD_KEYS`]) are taken out.
-#[cfg(any(test, feature = "diagnostics"))]
-fn without_record_keys(mut keys: Vec<KeyState>, taken: [bool; 2]) -> Vec<KeyState> {
-    keys.retain(|k| !RECORD_KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
-    keys
-}
-
-/// Which diagnostics keys are in use, in the order of [`RECORD_KEYS`]:
-/// F7 while frames are captured, F8 while the pass recorder is on.
-#[cfg(any(test, feature = "diagnostics"))]
-fn record_keys_taken() -> [bool; 2] {
-    #[cfg(feature = "diagnostics")]
-    let recorder = larp_gpu::passrec::on();
-    #[cfg(not(feature = "diagnostics"))]
-    let recorder = false;
-    [larp_gpu::capture::on(), recorder]
-}
-
-/// Diagnostics: F7, while frames are captured (`LARP_CAPTURE`,
-/// `larp_gpu::capture::on`), captures the next frame with its targets
+/// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
-/// title and the settings menu are not given a key taken here; a key not
-/// in use stays theirs (F7 also switches the first-person view).
+/// title is not given a key taken here.
 #[cfg(feature = "diagnostics")]
-fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
+fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const KEYS: [u8; 2] = [0x76, 0x77];
     static HELD: [std::sync::atomic::AtomicBool; 2] = [const { std::sync::atomic::AtomicBool::new(false) }; 2];
-    let taken = record_keys_taken();
-    for (i, key) in RECORD_KEYS.into_iter().enumerate() {
+    let taken = [true, larp_gpu::passrec::on()];
+    for (i, key) in KEYS.into_iter().enumerate() {
         if !taken[i] {
             continue;
         }
@@ -541,7 +468,8 @@ fn record_keys(keys: Vec<KeyState>) -> Vec<KeyState> {
             }
         }
     }
-    without_record_keys(keys, taken)
+    keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    keys
 }
 
 /// Extracts the settings-menu action bitmask, digital gamepad button bitmask
@@ -699,33 +627,6 @@ fn menu_poll_state_boundary_between_analog_drift_and_digital_close_button() {
     assert!(sw_chord.active(mh, mb, &mv, at_1s));
     assert!(!sw_chord.active(held_drift, btns_drift, &vks_drift, at_1s + Duration::from_millis(50)));
     assert!(!sw_chord.active(ch, cb, &cv, t0 + menu::SWALLOW_MAX));
-}
-
-#[cfg(test)]
-#[test]
-fn f7_switches_first_person_unless_frame_capture_is_on() {
-    use crate::settings as menu;
-    let key = |virtual_key| KeyState { virtual_key, ..Default::default() };
-    let first_person = |keys: Vec<KeyState>| menu_poll_state(&[None; PADS], &keys).0 & menu::FIRST_PERSON;
-    // No capture folder, recorder off: F7 and F8 are left alone, and F7
-    // reaches the first-person switch.
-    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [false, false]);
-    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76, 0x77, b'W']);
-    assert_eq!(first_person(kept), menu::FIRST_PERSON);
-    // Capturing: F7 is the capture key's alone.
-    let kept = without_record_keys(vec![key(0x76), key(0x77), key(b'W')], [true, false]);
-    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x77, b'W']);
-    assert_eq!(first_person(kept), 0);
-    // Recorder on: only F8 is taken.
-    let kept = without_record_keys(vec![key(0x76), key(0x77)], [false, true]);
-    assert_eq!(kept.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [0x76]);
-    // What record_keys takes: F7 only with a capture folder, so with
-    // LARP_CAPTURE unset (as in CI) F7 reaches the first-person switch.
-    let capturing = std::env::var_os("LARP_CAPTURE").is_some();
-    assert_eq!(record_keys_taken()[0], capturing);
-    if !capturing {
-        assert_eq!(first_person(without_record_keys(vec![key(0x76)], record_keys_taken())), menu::FIRST_PERSON);
-    }
 }
 
 #[repr(C)]
@@ -932,6 +833,10 @@ pub struct Hub {
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
+    /// Held from reading the source to making the readings, so that the
+    /// poll thread and the main loop's boundary ([`Hub::main_loop`]) do
+    /// not make them out of order.
+    polling: Mutex<()>,
     /// Sets motor speeds on the host; taken by the rumble thread alone.
     rumbler: Mutex<Rumbler>,
     /// The motor levels the title asked for last on each pad and the rumble
@@ -971,6 +876,7 @@ impl Hub {
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
+            polling: Mutex::new(()),
             state: Mutex::new(State {
                 mapped: true,
                 taps: Default::default(),
@@ -994,6 +900,7 @@ impl Hub {
     /// A hub over the host's input, polled from now on.
     fn start(source: Box<dyn Source>) -> &'static Hub {
         let hub = Hub::new(source);
+        let _ = RUNNING.set(hub);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -1033,6 +940,34 @@ impl Hub {
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
         stats::poll_begins();
+        let events = {
+            let _serial = lock(&self.polling);
+            self.read(true)
+        };
+        stats::polled();
+        self.deliver(events);
+    }
+
+    /// The main loop's boundary `n` under `LARP_FIXED_CLOCK`, on the title's
+    /// main thread: the source's steps due at it, and when they change
+    /// anything a reading of them now, so that the title sees them in this
+    /// iteration. Callbacks are left for the poll thread: this runs inside
+    /// the title's counter read.
+    fn main_loop(&self, n: u64) {
+        let _serial = lock(&self.polling);
+        let changed = lock(&self.source).main_loop(n);
+        if !changed {
+            return;
+        }
+        let events = self.read(false);
+        let mut state = self.state();
+        let later = std::mem::replace(&mut state.pending, events);
+        state.pending.extend(later);
+    }
+
+    /// Reads the host and makes readings of it; the events to deliver.
+    /// `counted`: the poll statistics note it (the poll thread's).
+    fn read(&self, counted: bool) -> Vec<Event> {
         let (pads, keys) = {
             let asked = Instant::now();
             let mut source = lock(&self.source);
@@ -1048,7 +983,9 @@ impl Hub {
             }
             let typed = Instant::now();
             let keys = source.keys();
-            stats::poll_host(wait, typed.elapsed());
+            if counted {
+                stats::poll_host(wait, typed.elapsed());
+            }
             (pads, keys)
         };
         #[cfg(feature = "diagnostics")]
@@ -1057,9 +994,7 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
-        stats::polled();
-        self.deliver(events);
+        self.state().poll(&self.devices, pads, keys, blocked)
     }
 
     /// Runs callbacks, never under our lock: they call back into us. One
@@ -1110,9 +1045,6 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
-        }
-        if !keys.is_empty() {
-            note_input(LastInput::KeyboardMouse);
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
@@ -1199,7 +1131,29 @@ fn host() -> Box<dyn Source> {
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(record::wrap(host()))));
+/// The hub, once the title has made it (without making it).
+static RUNNING: OnceLock<&'static Hub> = OnceLock::new();
+
+/// The main loop's boundary `n` under `LARP_FIXED_CLOCK` (`super::clock`), on the title's main
+/// thread: the input script's frame-locked steps happen here, read by the title this iteration.
+pub(crate) fn main_loop(n: u64) {
+    if let Some(hub) = RUNNING.get() {
+        hub.main_loop(n);
+    }
+}
+
+/// Frames begun since the control anchor, once it is set; main-loop iterations under
+/// `LARP_FIXED_CLOCK` (`script::anchor_frames`).
+pub(crate) fn anchor_frames() -> Option<u64> {
+    script::anchor_frames()
+}
+
+/// The control anchor (`LARP_INPUT_RECORD`, `LARP_INPUT_SCRIPT` `c<seconds>`): the game's
+/// control gate has opened. Called by apps/larp's route; the first call counts.
+pub fn input_anchor() {
+    script::set_anchor();
+}
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1929,9 +1883,6 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
-                if ps_pad.pressed() {
-                    note_input(LastInput::PlayStationPad);
-                }
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

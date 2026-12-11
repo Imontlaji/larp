@@ -400,10 +400,85 @@ impl Feed {
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
             return Ok(());
         }
+        #[cfg(feature = "diagnostics")]
+        let t0 = std::time::Instant::now();
         take(from, data, to - from);
+        #[cfg(feature = "diagnostics")]
+        bar_probe(t0, start, self.heap.as_ref().map_or(0, |h| h.end - h.start), from, to);
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+}
+
+/// Diagnostics, `LARP_FEED_BAR_PROBE=1`: what writing each announced range straight into card memory the
+/// CPU maps (a GPU upload heap, over the large BAR) would cost the announcing thread, against today's
+/// take into upload memory. A buffer of the heap's size is made once and never read by the card; each
+/// range is taken a second time into it at the range's own offset, and both takes are timed.
+/// [0] ns into upload memory, [1] ns into card memory, [2] bytes, [3] ranges; [4] the buffer could
+/// not be made.
+#[cfg(feature = "diagnostics")]
+static BAR_PROBE: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+#[cfg(feature = "diagnostics")]
+fn bar_probe(t0: std::time::Instant, start: usize, heap_len: usize, from: usize, to: usize) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_FEED_BAR_PROBE").is_ok_and(|v| v.trim() == "1")) {
+        return;
+    }
+    let upload_ns = t0.elapsed().as_nanos() as u64;
+    // The heap's size (the feed's heap, known here): the card buffer's. A range past the
+    // buffer is not probed (counted with those not made).
+    static BUF: OnceLock<Option<(ID3D12Resource, usize, usize)>> = OnceLock::new();
+    // The heap's first fill queues its range before the feed holds the heap: not probed, and the
+    // buffer not made until the heap is known.
+    if heap_len == 0 {
+        return;
+    }
+    let probe = BUF.get_or_init(|| {
+        let size = (heap_len as u64).next_multiple_of(1 << 16);
+        let made = if size == 0 {
+            None
+        } else {
+            crate::host::host().and_then(|h| h.card_mapped_buffer(crate::hostmem::Pool::FedHeap, size))
+        };
+        tracing::info!(size, made = made.is_some(), "the fed heap's BAR probe (LARP_FEED_BAR_PROBE)");
+        made.map(|(b, p)| (b, p as usize, size as usize))
+    });
+    let Some((_, base, size)) = *probe else {
+        BAR_PROBE[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    if to - start > size {
+        BAR_PROBE[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    let t1 = std::time::Instant::now();
+    take(from, (base + (from - start)) as *mut u8, to - from);
+    BAR_PROBE[1].fetch_add(t1.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    BAR_PROBE[0].fetch_add(upload_ns, Ordering::Relaxed);
+    BAR_PROBE[2].fetch_add((to - from) as u64, Ordering::Relaxed);
+    BAR_PROBE[3].fetch_add(1, Ordering::Relaxed);
+}
+
+/// Diagnostics: the BAR probe's line, per frame ([`bar_probe`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn bar_probe_line(frames: f64) {
+    let v: [u64; 5] = std::array::from_fn(|i| BAR_PROBE[i].swap(0, Ordering::Relaxed));
+    if v[3] == 0 && v[4] == 0 {
+        return;
+    }
+    let mb = v[2] as f64 / 1e6;
+    tracing::info!(
+        "the fed heap's BAR probe per frame: {:.1} ranges, {:.2} MB; taken into upload memory {:.2} ms ({:.0} us/MB), \
+         into card memory over the BAR {:.2} ms ({:.0} us/MB); {} not made",
+        v[3] as f64 / frames,
+        mb / frames,
+        v[0] as f64 / 1e6 / frames,
+        if mb > 0.0 { v[0] as f64 / 1e3 / mb } else { 0.0 },
+        v[1] as f64 / 1e6 / frames,
+        if mb > 0.0 { v[1] as f64 / 1e3 / mb } else { 0.0 },
+        v[4],
+    );
 }
 
 /// No upload memory could be made for a range of the heap: it did not go

@@ -60,10 +60,14 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A mesh program lowered to compute ([`Shader::mesh_emu_translated`]).
+    emu: OnceLock<Option<Translated>>,
+    /// Its index-only compute step ([`Shader::mesh_io_translated`]).
+    io: OnceLock<Option<Translated>>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -109,12 +113,37 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                emu: OnceLock::new(),
+                io: OnceLock::new(),
             })
         })
         .clone()
+}
+
+/// `LARP_SHADER_HASH_MAP=1`: each program's code as handed to the host (a variant once), logged with the
+/// hash vkd3d-proton gives that code (64-bit FNV-1 of the container, `vkd3d_shader_hash`), so the
+/// driver's statistics vkd3d logs by its hash (our build's `VKD3D_LARP_PIPELINE_STATS`) join the
+/// title's program hash: a line `LARP-SHADER-MAP title=<hash> stage=<stage> variant=<v> vkd3d=<hash>`.
+fn note_vkd3d_hash(hash: &str, stage: &str, variant: &str, dxil: &[u8]) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<(String, u64)>>> = std::sync::Mutex::new(None);
+    if !*ON.get_or_init(|| larp_core::switch::on("LARP_SHADER_HASH_MAP")) {
+        return;
+    }
+    let vkd3d = vkd3d_hash(dxil);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    // by title and code: two programs can translate to the same code, and each is to be named
+    if seen.get_or_insert_with(Default::default).insert((hash.to_owned(), vkd3d)) {
+        tracing::info!("LARP-SHADER-MAP title={hash} stage={stage} variant={variant} vkd3d={vkd3d:016x}");
+    }
+}
+
+/// vkd3d-proton's hash of a shader container (`vkd3d_shader_hash`: FNV-1, 64 bits).
+fn vkd3d_hash(code: &[u8]) -> u64 {
+    code.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| h.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b))
 }
 
 /// A translated shader and the console resources its code reads.
@@ -187,6 +216,7 @@ impl Shader {
                     Err(_) => crate::shader_replace::untranslated(&self.hash, self.stage),
                 }
                 if let Ok(t) = &done {
+                    note_vkd3d_hash(&self.hash, self.stage, if t.replaced { "replaced" } else { "translated" }, &t.host.dxil);
                     crate::halves::translated(&self.hash, self.stage, &t.host);
                     #[cfg(feature = "diagnostics")]
                     if let [made, left] = t.host.lds_meetings
@@ -291,6 +321,7 @@ impl Shader {
                 drop(zone);
                 match done {
                     Ok(t) => {
+                        note_vkd3d_hash(&self.hash, self.stage, "quad", &t.host.dxil);
                         let first = depth_first(&self.container);
                         let stores = t.stores || t.stores_images;
                         tracing::trace!(
@@ -314,6 +345,89 @@ impl Shader {
                 }
             },
         )
+    }
+}
+
+impl Shader {
+    /// A mesh program lowered to a compute program that writes its vertices and primitives to
+    /// a buffer, for hosts without mesh shaders (`larp_shader::emit::translate_mesh_emulated`,
+    /// drawn by `crate::mesh_emu`). None for other stages and for a program that does not
+    /// translate so; said once.
+    pub(crate) fn mesh_emu_translated(&self) -> Option<&Translated> {
+        timed(&self.emu, || {
+            if self.stage != "mesh" {
+                return None;
+            }
+            let zone = larp_tracy::zone!("shader translation (mesh emulation)", "{}", self.hash);
+            let done = translate_as(&self.container, Variant::MeshEmu);
+            drop(zone);
+            match done {
+                Ok(t) if t.host.mesh_emu.is_some() => {
+                    note_vkd3d_hash(&self.hash, self.stage, "mesh-emu", &t.host.dxil);
+                    if let Some(dir) = std::env::var_os("LARP_SHADER_SAVE") {
+                        let path = std::path::PathBuf::from(dir).join(format!("{}.mesh-emu.dxil", self.hash));
+                        let _ = std::fs::write(path, &t.host.dxil);
+                    }
+                    Some(t)
+                }
+                Ok(_) => {
+                    tracing::warn!(hash = %self.hash, "mesh emulation: the translation has no output layout");
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!(hash = %self.hash, error = %e, "mesh emulation: does not translate");
+                    None
+                }
+            }
+        })
+    }
+}
+
+impl Shader {
+    /// The mesh program as the index-only compute step of the mesh vertex mode
+    /// (`larp_shader::emit::translate_mesh_index_only`): it writes index words and per-primitive
+    /// values, the vertices are the vertex program's. None for other stages and where it does not
+    /// translate so.
+    pub(crate) fn mesh_io_translated(&self) -> Option<&Translated> {
+        timed(&self.io, || {
+            if self.stage != "mesh" {
+                return None;
+            }
+            match translate_as(&self.container, Variant::MeshIo) {
+                Ok(t) if t.host.mesh_emu.is_some() => {
+                    note_vkd3d_hash(&self.hash, self.stage, "mesh-io", &t.host.dxil);
+                    Some(t)
+                }
+                Ok(_) => None,
+                Err(e) => {
+                    tracing::debug!(hash = %self.hash, error = %e, "mesh vertex mode: no index-only compute step");
+                    None
+                }
+            }
+        })
+    }
+
+    /// The mesh program as the vertex program of its emulated draw for the pixel program
+    /// `ps_dxil` (`larp_shader::emit::translate_mesh_vertex`), laid out as `io`, its index-only
+    /// compute step. Made per pipeline (it depends on what the pixel program reads).
+    pub(crate) fn mesh_vertex_translated(&self, io: &Translated, ps_dxil: Option<&[u8]>, indexed: bool) -> Result<Translated, String> {
+        let emu = io.host.mesh_emu.as_ref().ok_or("no layout")?;
+        let host = if indexed {
+            larp_shader::emit::translate_mesh_vertex_indexed(&self.container, emu, ps_dxil)
+        } else {
+            larp_shader::emit::translate_mesh_vertex(&self.container, emu, ps_dxil)
+        }
+        .map_err(|e| e.to_string())?;
+        note_vkd3d_hash(&self.hash, self.stage, if indexed { "mesh-vertex-indexed" } else { "mesh-vertex" }, &host.dxil);
+        Ok(Translated {
+            host,
+            used: io.used.clone(),
+            stores: io.stores,
+            stores_by_address: io.stores_by_address,
+            stores_images: io.stores_images,
+            threads: None,
+            replaced: false,
+        })
     }
 }
 
@@ -387,9 +501,11 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
-        container: Vec::new(),
+        container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
+        emu: OnceLock::new(),
+        io: OnceLock::new(),
     }))
 }
 
@@ -409,6 +525,20 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 /// The translation of `container`, or with `quad_masked` its quad mask variant
 /// (`larp_shader::emit::translate_quad_masked`).
 fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+    translate_as(container, if quad_masked { Variant::QuadMasked } else { Variant::Plain })
+}
+
+/// Which translation of a container ([`translate_as`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Plain,
+    QuadMasked,
+    MeshEmu,
+    MeshIo,
+}
+
+/// [`translate`], or the mesh emulation variant (`Shader::mesh_emu_translated`).
+fn translate_as(container: &[u8], variant: Variant) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -417,10 +547,11 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = if quad_masked {
-        crate::shader_cache::host_shader_quad_masked(container)?
-    } else {
-        crate::shader_cache::host_shader(container)?
+    let host = match variant {
+        Variant::QuadMasked => crate::shader_cache::host_shader_quad_masked(container)?,
+        Variant::MeshEmu => crate::shader_cache::host_shader_mesh_emu(container)?,
+        Variant::MeshIo => crate::shader_cache::host_shader_mesh_io(container)?,
+        Variant::Plain => crate::shader_cache::host_shader(container)?,
     };
     Ok(native_half(host, programs))
 }
@@ -590,6 +721,29 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(&pipeline(this).host)
 }
 
+/// For a title compute pipeline whose host PSO was not built (e.g. refused
+/// with `0x80070057` on a GPU without DXR 1.1), returns its compute shader
+/// when the translated shader binds an RTAS (`SLOT_RTAS`).
+pub(crate) fn dropped_rt_compute<'a>(this: This) -> Option<&'a Shader> {
+    if this.is_null() {
+        return None;
+    }
+    let p = pipeline(this);
+    if p.builder || p.shaders.len() != 1 {
+        return None;
+    }
+    let shader = p.shaders.first()?;
+    if shader.stage != "compute" {
+        return None;
+    }
+    let t = shader.translated()?;
+    t.host
+        .root_srvs
+        .iter()
+        .any(|&slot| larp_shader::emit::sites::is_rtas_slot(slot))
+        .then_some(shader.as_ref())
+}
+
 /// The quad mask variant of a title pipeline's host pipeline: its pixel
 /// program's variant in place of the program (`Shader::quad_translated`), or a
 /// pixel stage that kills by the mask where it has none, and the sample mask
@@ -611,7 +765,7 @@ pub(crate) fn making() -> u64 {
 /// Host pipelines, for the performance panel: made (compiled by the
 /// driver) and loaded from the library since the start; being made now (our
 /// translation and the driver's compile), and queued and not made yet.
-pub(crate) fn host_counts() -> [u64; 4] {
+pub fn host_counts() -> [u64; 4] {
     use std::sync::atomic::Ordering::Relaxed;
     [blobs::MADE.load(Relaxed), blobs::LOADED.load(Relaxed), make::making_now(), make::waiting()]
 }
@@ -679,8 +833,30 @@ pub(crate) fn note_drop(this: This) {
             })
     };
     if let Some(why) = why {
+        if !this.is_null() {
+            drop_stack_once(this, &why);
+        }
         note_why_of(this, why);
     }
+}
+
+/// The first drop of each pipeline: the raw return addresses on the
+/// dropping thread's stack, for finding the title's code that asked for it
+/// (`tools/bench` maps them to title offsets with the log's `mapped at`).
+#[cfg(feature = "diagnostics")]
+fn drop_stack_once(this: This, why: &str) {
+    use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+    static SEEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+    if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(this as usize) {
+        return;
+    }
+    let mut frames = [std::ptr::null_mut(); 32];
+    // SAFETY: room for 32 frames.
+    let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let p = pipeline(this);
+    let shaders: Vec<&str> = p.shaders.iter().map(|s| s.hash.as_str()).collect();
+    let addrs: Vec<String> = frames[..n].iter().map(|f| format!("{:#x}", *f as usize)).collect();
+    tracing::warn!(target: "larp_gpu::drop_stack", "drop stack: {why}; shaders {shaders:?}; thread {:?}; frames {}", std::thread::current().id(), addrs.join(" "));
 }
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
@@ -1130,5 +1306,15 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod vkd3d_hash_tests {
+    /// FNV-1 64 (multiply, then xor), as vkd3d-proton hashes a shader: the published value for "a".
+    #[test]
+    fn matches_fnv1_64() {
+        assert_eq!(super::vkd3d_hash(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(super::vkd3d_hash(b"a"), 0xaf63_bd4c_8601_b7be);
     }
 }

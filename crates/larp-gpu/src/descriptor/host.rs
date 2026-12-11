@@ -88,6 +88,9 @@ pub(crate) struct HostHeap {
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
+    /// Per slot, the shape of the last view made there ([`shape_of`]): what a default null takes
+    /// ([`HostHeap::null_default`]) once that view has ended.
+    shape: Box<[std::sync::atomic::AtomicU8]>,
     /// The host resource each slot views, held while the slot does: shaders
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
@@ -310,10 +313,54 @@ pub(crate) fn probe_view_limit() {
                         NodeMask: 0,
                     })
             };
+            if let Err(error) = &made {
+                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+                // SAFETY: options is the correctly sized writable options structure.
+                let reported = unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                };
+                let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
+                // SAFETY: limits is the correctly sized writable options19 structure.
+                let limits_reported = unsafe {
+                    host.device.CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS19,
+                        (&raw mut limits).cast(),
+                        size_of_val(&limits) as u32,
+                    )
+                };
+                tracing::info!(
+                    views = count,
+                    hresult = format_args!("{:#010x}", error.code().0 as u32),
+                    resource_binding_tier = ?reported.ok().map(|_| options.ResourceBindingTier.0),
+                    max_view_descriptors = ?limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
+                    "host shader-visible descriptor heap allocation failed"
+                );
+            }
             made.is_ok()
         };
+        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
+        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
+        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
+        // those slots so lighting & RT shadows read garbage and rendered pitch black!
+        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
+        let uncapped = std::env::var("LARP_VIEW_HEAP")
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
+        // Other vendors keep the larger heap when every replacement has its
+        // variant for it (as before the port).
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
+        let wide_ok = missing_wide_variants == 0 && !host.is_amd();
+        if uncapped && missing_wide_variants > 0 {
+            tracing::warn!(
+                missing_wide_variants,
+                "LARP_VIEW_HEAP=uncapped: {missing_wide_variants} replacement shaders have no variant for the larger heap; \
+                 lighting can render wrong with them"
+            );
+        }
+        let views = if (uncapped || wide_ok) && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -545,6 +592,7 @@ impl HostHeap {
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
+            shape: (0..count as usize).map(|_| std::sync::atomic::AtomicU8::new(SHAPE_UNKNOWN)).collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
@@ -1009,13 +1057,6 @@ pub(crate) mod drawstat {
     }
 }
 
-/// Whether the `failures`-th dynamic-slot refusal is worth a warning line:
-/// the first, and every 1024th after — exhaustion that persists stays
-/// visible in the log without a line per refused take.
-fn dynamic_refusal_due(failures: u64) -> bool {
-    failures == 1 || failures % 1024 == 0
-}
-
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1054,11 +1095,8 @@ impl HostHeap {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if dynamic_refusal_due(failures) {
-                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
-            }
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1270,12 +1308,26 @@ impl HostHeap {
                     .store(null_kind_for(&view), std::sync::atomic::Ordering::Relaxed);
             }
             None => {
-                null_view(self.cpu(index));
+                self.null_default(index);
                 self.null_kind[index as usize]
                     .store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
             }
         }
         self.keep(index, None);
+    }
+
+    /// Makes slot `index` a null view when its view is not known any more: of the shape of the last view made
+    /// there (`LARP_NULL_SHAPE`, on unless 0), else the null 2D view.
+    fn null_default(&self, index: u32) {
+        let shape = self
+            .shape
+            .get(index as usize)
+            .map_or(SHAPE_UNKNOWN, |s| s.load(std::sync::atomic::Ordering::Relaxed));
+        note_default_null(shape);
+        if crate::perf_flags::null_shape() && null_shaped(shape, self.cpu(index)) {
+            return;
+        }
+        null_view(self.cpu(index));
     }
 
     /// The title slots that hold buffer views.
@@ -1436,7 +1488,7 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.cpu(index));
+            self.null_default(index);
         }
         self.set_shift(index, 0);
         #[cfg(feature = "diagnostics")]
@@ -1963,6 +2015,11 @@ impl HostHeap {
             } else {
                 make(&view, self.cpu(index))
             };
+            if !self.sampler {
+                if let Some(s) = self.shape.get(index as usize) {
+                    s.store(shape_of(&view), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let mut skip_keep_none = false;
             if kept.is_none() && !self.sampler {
                 let wanted = null_kind_for(&view);
@@ -2215,6 +2272,108 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
             .cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>()
             .read_unaligned()
     }
+}
+
+/// How [`texture2d_uav_for_clear`] clears a Texture2D UAV to zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClearUavKind {
+    Float,
+    Uint,
+}
+
+fn clear_uav_kind(format: DXGI_FORMAT) -> Option<ClearUavKind> {
+    match format {
+        DXGI_FORMAT_R32G32B32A32_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_FLOAT
+        | DXGI_FORMAT_R16G16B16A16_UNORM
+        | DXGI_FORMAT_R16G16B16A16_SNORM
+        | DXGI_FORMAT_R32G32_FLOAT
+        | DXGI_FORMAT_R10G10B10A2_UNORM
+        | DXGI_FORMAT_R11G11B10_FLOAT
+        | DXGI_FORMAT_R8G8B8A8_UNORM
+        | DXGI_FORMAT_R8G8B8A8_SNORM
+        | DXGI_FORMAT_R16G16_FLOAT
+        | DXGI_FORMAT_R16G16_UNORM
+        | DXGI_FORMAT_R16G16_SNORM
+        | DXGI_FORMAT_R32_FLOAT
+        | DXGI_FORMAT_R8G8_UNORM
+        | DXGI_FORMAT_R8G8_SNORM
+        | DXGI_FORMAT_R16_FLOAT
+        | DXGI_FORMAT_R16_UNORM
+        | DXGI_FORMAT_R16_SNORM
+        | DXGI_FORMAT_R8_UNORM
+        | DXGI_FORMAT_R8_SNORM
+        | DXGI_FORMAT_B8G8R8A8_UNORM => Some(ClearUavKind::Float),
+        DXGI_FORMAT_R32G32B32A32_UINT
+        | DXGI_FORMAT_R32G32_UINT
+        | DXGI_FORMAT_R32_UINT
+        | DXGI_FORMAT_R16G16B16A16_UINT
+        | DXGI_FORMAT_R16G16_UINT
+        | DXGI_FORMAT_R16_UINT
+        | DXGI_FORMAT_R10G10B10A2_UINT
+        | DXGI_FORMAT_R8G8B8A8_UINT
+        | DXGI_FORMAT_R8G8_UINT
+        | DXGI_FORMAT_R8_UINT => Some(ClearUavKind::Uint),
+        _ => None,
+    }
+}
+
+/// If `view` is a `View::Unordered` of a non-depth, single-sample
+/// `D3D12_RESOURCE_DIMENSION_TEXTURE2D` with `ALLOW_UNORDERED_ACCESS` and a
+/// clearable color/radiance format, returns the host texture, resolved UAV
+/// description (matching [`make`]), effective format, and clear kind.
+/// Never matches buffers or depth twins.
+pub(crate) fn texture2d_uav_for_clear(
+    view: &View,
+) -> Option<(
+    ID3D12Resource,
+    Option<D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+    DXGI_FORMAT,
+    ClearUavKind,
+)> {
+    let View::Unordered(resource, _counter, desc) = view else {
+        return None;
+    };
+    let resource = *resource as crate::object::This;
+    if crate::resource::depth_and_unordered(resource)
+        || crate::resource::twin_resource(resource).is_some()
+        || crate::resource::twin_plane_resource(resource).is_some()
+    {
+        return None;
+    }
+    let texture = crate::resource::host_resource(resource)?;
+    // SAFETY: a plain query on a live resource.
+    let tex_desc = unsafe { texture.GetDesc() };
+    if tex_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !tex_desc.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        || tex_desc.SampleDesc.Count > 1
+    {
+        return None;
+    }
+    let mut uav = desc.as_ref().map(uav_desc);
+    if let Some(d) = &uav
+        && !matches!(
+            d.ViewDimension,
+            D3D12_UAV_DIMENSION_TEXTURE2D | D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+        )
+    {
+        return None;
+    }
+    if !fits(texture, uav.as_mut().map(|d| &mut d.Format), true, &[]) {
+        return None;
+    }
+    if let Some(d) = &uav
+        && !in_texture(texture, &view_words(d), 2, true)
+    {
+        return None;
+    }
+    let format = uav
+        .as_ref()
+        .map(|d| d.Format)
+        .filter(|f| f.0 != 0)
+        .unwrap_or(tex_desc.Format);
+    let kind = clear_uav_kind(format)?;
+    Some((texture.clone(), uav, format, kind))
 }
 
 /// A buffer view of title memory at `address` on its host copy: the first
@@ -4012,20 +4171,8 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
-    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
-}
-
-/// The title object may already have been freed when its staging slot retires.
-/// Consult the host resource still owned by the slot if its view needs the dimension.
-pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
-    write_null(view, at, |_| {
-        // SAFETY: the staging slot retains this host reference through the descriptor write.
-        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
-    });
-}
-
-fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
     let Some(host) = host() else { return };
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
@@ -4212,6 +4359,67 @@ fn null_uav_desc(dimension: Option<u32>, format: Option<u32>) -> D3D12_UNORDERED
 
 /// A buffer view that reads zeros (raw, as translated shaders mostly read
 /// buffers).
+/// [`shape_of`]: no view made yet, or one a default null cannot copy.
+const SHAPE_UNKNOWN: u8 = 0;
+/// [`shape_of`]: a shader view of a buffer (D3D12_SRV_DIMENSION_BUFFER).
+const SHAPE_BUFFER_SRV: u8 = 1;
+/// [`shape_of`]: an unordered view (a default null, a shader view, does not fit it either).
+const SHAPE_UAV: u8 = 0x40;
+/// D3D12_SRV_DIMENSION_TEXTURE2D: what the default null is.
+const SHAPE_TEXTURE2D: u8 = 4;
+
+/// The shape a null of `view` has: [`SHAPE_BUFFER_SRV`], a shader view's texture dimension (2..=10, the title's
+/// D3D12_SRV_DIMENSION), [`SHAPE_UAV`], or [`SHAPE_UNKNOWN`].
+fn shape_of(view: &View) -> u8 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    let texture = |d: u32| if (2..=10).contains(&d) { d as u8 } else { SHAPE_UNKNOWN };
+    match view {
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => SHAPE_BUFFER_SRV,
+        View::Placed(false, resource, _) if resource[0] == 1 => SHAPE_BUFFER_SRV,
+        View::Shader(_, Some(desc)) => texture(desc[1]),
+        View::Placed(false, _, desc) => texture(desc[1]),
+        View::Unordered(..) | View::Placed(true, ..) => SHAPE_UAV,
+        _ => SHAPE_UNKNOWN,
+    }
+}
+
+/// Makes the null of `shape` at `at`; false for a shape it has no null for ([`SHAPE_UNKNOWN`], [`SHAPE_UAV`]).
+fn null_shaped(shape: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+    match shape {
+        SHAPE_BUFFER_SRV => null_buffer_view(at),
+        2..=10 => {
+            let mut words = [0u32; 10];
+            words[1] = u32::from(shape);
+            null_like(&words, at);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Counts default nulls, and those whose slot last held a view of another shape than the null 2D view (logged at
+/// each power of two): with `LARP_NULL_SHAPE=0` these are the mismatches.
+fn note_default_null(shape: u8) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ALL: AtomicU64 = AtomicU64::new(0);
+    static OTHER: AtomicU64 = AtomicU64::new(0);
+    let all = ALL.fetch_add(1, Relaxed) + 1;
+    if shape == SHAPE_UNKNOWN || shape == SHAPE_TEXTURE2D {
+        return;
+    }
+    let other = OTHER.fetch_add(1, Relaxed) + 1;
+    if other.is_power_of_two() {
+        tracing::info!(
+            shape,
+            other,
+            all,
+            shaped = crate::perf_flags::null_shape(),
+            "descriptors: a default null for a slot whose last view was not 2D (shape: 1 buffer, 2-10 the SRV \
+             dimension, 64 unordered)"
+        );
+    }
+}
+
 fn null_buffer_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = null_buffer_view_desc();
@@ -4369,16 +4577,6 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
-    }
-
-    #[test]
-    fn dynamic_slot_refusals_warn_first_and_every_1024th() {
-        assert!(dynamic_refusal_due(1));
-        assert!(!dynamic_refusal_due(2));
-        assert!(!dynamic_refusal_due(1023));
-        assert!(dynamic_refusal_due(1024));
-        assert!(!dynamic_refusal_due(1025));
-        assert!(dynamic_refusal_due(2048));
     }
 
     /// Typed buffer views of integer formats are marked in the table of

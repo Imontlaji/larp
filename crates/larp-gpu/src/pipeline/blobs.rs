@@ -40,7 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -95,6 +95,8 @@ type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
 struct Store {
     entries: Option<PathBuf>,
+    /// A startup snapshot for manifest hits. Misses still use the live cache path.
+    indexed: OnceLock<HashSet<String>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -174,7 +176,7 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        Self { entries, indexed: OnceLock::new(), pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
@@ -185,6 +187,27 @@ impl Store {
             std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
         })
     }
+}
+
+/// Enumerates the blob buckets once. On Windows the directory entry already
+/// carries its file size, avoiding a separate metadata syscall for each hit.
+fn index_existing_blobs(dir: &Path) -> HashSet<String> {
+    let mut indexed = HashSet::new();
+    for prefix in 0..=u8::MAX {
+        let prefix = format!("{prefix:02x}");
+        let Ok(entries) = std::fs::read_dir(dir.join(&prefix)) else { continue };
+        for entry in entries.flatten() {
+            let suffix = entry.file_name();
+            let Some(suffix) = suffix.to_str() else { continue };
+            if suffix.len() == 30
+                && suffix.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && entry.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+            {
+                indexed.insert(format!("{prefix}{suffix}"));
+            }
+        }
+    }
+    indexed
 }
 
 fn store() -> Option<&'static Store> {
@@ -426,13 +449,29 @@ pub(crate) fn removal_note() -> String {
 }
 
 /// A pipeline's name on disk: the hash of what its host
-/// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+/// description holds. The serialized root signature `root` and its static
+/// samplers' places (`super::samplers::places`) are one part.
+pub(crate) fn name(
+    kind: &str,
+    root: &[u8],
+    places: &super::samplers::Places,
+    code: &[&[u8]],
+    state: &str,
+) -> String {
     let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
-        h.update(&(part.len() as u64).to_le_bytes());
-        h.update(part);
+    let mut part = |bytes: &[&[u8]]| {
+        let len: usize = bytes.iter().map(|b| b.len()).sum();
+        h.update(&(len as u64).to_le_bytes());
+        for b in bytes {
+            h.update(b);
+        }
+    };
+    part(&[kind.as_bytes()]);
+    part(&[root, places.bytes()]);
+    for c in code {
+        part(&[c]);
     }
+    part(&[state.as_bytes()]);
     h.finalize().to_hex()[..32].to_owned()
 }
 
@@ -481,14 +520,32 @@ pub(crate) fn entries_dir() -> Option<&'static Path> {
     store()?.entries.as_deref()
 }
 
-/// Whether the blob named `name` is queued for the writer or on disk
-/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
+/// Index only a native Windows cache with a matching warm manifest.
+pub(crate) fn index_manifest_blobs() {
+    if crate::host::on_wine() {
+        return;
+    }
+    let Some(store) = store() else { return };
+    let Some(dir) = &store.entries else { return };
+    store.indexed.get_or_init(|| {
+        let began = Instant::now();
+        let indexed = index_existing_blobs(dir);
+        tracing::info!(entries = indexed.len(), ms = began.elapsed().as_millis() as u64,
+            "pipeline blobs: indexed the warm cache");
+        indexed
+    });
+}
+
+/// A manifest hit can use the startup snapshot. The usual blob reader still
+/// validates the header and digest when a draw or dispatch needs the pipeline.
 pub(crate) fn on_disk(name: &str) -> bool {
-    store().is_some_and(|store| store.on_disk(name))
+    store().is_some_and(|store| {
+        store.indexed.get().is_some_and(|indexed| indexed.contains(name)) || store.on_disk(name)
+    })
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
+/// pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
 /// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
@@ -936,12 +993,19 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !super::manifest::is_dirty() {
         return;
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
     send(Job::Created);
+}
+
+/// Save a newly populated manifest even if every pipeline came from disk.
+pub(crate) fn save_manifest_after_startup() {
+    if super::manifest::is_dirty() {
+        send(Job::Created);
+    }
 }
 
 /// At the end (`end_title`): waits up to 2 s for the
