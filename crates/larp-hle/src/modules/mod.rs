@@ -11,6 +11,7 @@
 pub mod apu;
 pub mod audio;
 pub mod bink;
+pub mod clock;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -69,6 +70,10 @@ pub(crate) fn all_with(title_memory: bool) -> Vec<HleModule> {
     ];
     if title_memory {
         all.push(xmem::release_module());
+    }
+    if clock::installed() {
+        // first: in front of the host's clocks
+        all.insert(0, clock::module());
     }
     all
 }

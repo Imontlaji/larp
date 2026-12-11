@@ -16,7 +16,9 @@ use larp_shader::{ResourceType, RootType, UsedResource};
 use crate::askwhy::{Ask, Who};
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
@@ -392,6 +394,10 @@ pub(crate) struct State {
     /// whether a topology was set, the render target and depth handles, the
     /// viewports, the scissors, the blend factor and the stencil reference.
     topology_set: bool,
+    /// True while an emulated mesh draw left `D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST` on the
+    /// active graphics host list; cleared on title topology sets, list replays, or lazily before
+    /// the next non-mesh draw.
+    emulated_topology: bool,
     target_handles: Vec<u64>,
     depth_handle: u64,
     targets_set: bool,
@@ -432,6 +438,18 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// The run of single-record indirect mesh draws open, one prep for all of them
+    /// (`crate::mesh_emu::Run`).
+    mesh_run: Option<crate::mesh_emu::Run>,
+    /// The open regions run asks its list to be split (`crate::list` `split_for_mesh`).
+    mesh_split: bool,
+    /// The host list the bind state (`host_pipeline`, `host_roots`, `host_heaps`, `sent`) is of,
+    /// and the other list's of a hoisted mesh run (`Self::use_list`).
+    cache_list: u64,
+    other_cache: Option<ListCache>,
+    /// The host lists of this list split from each other for hoisted mesh runs since its last
+    /// cut or reset: a copy of an upload block in one serves all (`Self::upload_view`).
+    upload_share: Vec<u64>,
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
@@ -808,6 +826,9 @@ struct UploadBlock {
     /// offset there and the host GPU address. Made at the first bind, and
     /// again after a cut (the part before keeps its own memory).
     copy: Option<(ID3D12Resource, u64, u64)>,
+    /// The host list `copy` is in. The lists of a split for a hoisted mesh run share it
+    /// ([`State::upload_share`]).
+    copy_list: u64,
 }
 
 /// Root views bound inside a list's upload block, and their bytes, since
@@ -2136,6 +2157,16 @@ struct Sent {
     had: [Vec<Had>; 2],
 }
 
+/// The bind state a host list was last given, kept while the other list of a hoisted mesh run
+/// is bound (`State::use_list`).
+struct ListCache {
+    list: u64,
+    pipeline: usize,
+    roots: [usize; 2],
+    heaps: [usize; 2],
+    had: [Vec<Had>; 2],
+}
+
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
@@ -2380,6 +2411,68 @@ mod constant_span_tests {
             }
         }
     }
+
+    #[test]
+    fn emulated_topology_skips_redundant_sets_and_restores_lazily() {
+        const LINELIST: u32 = 2;
+        const TRIANGLELIST: u32 = 4;
+        let rectangles = super::RECTANGLES;
+
+        // No title topology yet: first emulated draw emits TRIANGLELIST, subsequent ones skip,
+        // and leaving emulated draws emits nothing because the title set none.
+        let mut s = State::default();
+        assert!(s.need_emulated_topology());
+        assert!(!s.need_emulated_topology());
+        assert_eq!(s.restore_title_topology(), None);
+        assert_eq!(s.restore_title_topology(), None);
+
+        // Title already set TRIANGLELIST (or a console topology mapped to TRIANGLELIST):
+        // emulated draws emit nothing and leaving emits nothing.
+        assert!(s.cache_topology(TRIANGLELIST));
+        assert!(!s.need_emulated_topology());
+        assert!(!s.need_emulated_topology());
+        assert_eq!(s.restore_title_topology(), None);
+
+        assert!(s.cache_topology(rectangles));
+        assert!(!s.need_emulated_topology());
+        assert_eq!(s.restore_title_topology(), None);
+
+        // Title set LINELIST: first emulated draw switches to TRIANGLELIST, next skips,
+        // and the next non-mesh draw restores LINELIST lazily.
+        assert!(s.cache_topology(LINELIST));
+        assert!(s.need_emulated_topology());
+        assert!(!s.need_emulated_topology());
+        assert_eq!(s.restore_title_topology(), Some(LINELIST));
+        assert_eq!(s.restore_title_topology(), None);
+
+        // If the title re-sets LINELIST explicitly after an emulated draw (same value as before),
+        // cache_topology must still emit LINELIST because the list currently has TRIANGLELIST.
+        assert!(s.need_emulated_topology());
+        assert!(s.cache_topology(LINELIST));
+        assert_eq!(s.restore_title_topology(), None);
+
+        // If the title sets TRIANGLELIST explicitly after an emulated draw, the list already has
+        // TRIANGLELIST so cache_topology suppresses the redundant call.
+        assert!(s.need_emulated_topology());
+        assert!(!s.cache_topology(TRIANGLELIST));
+        assert_eq!(s.restore_title_topology(), None);
+    }
+
+    #[test]
+    fn hoisted_emulated_region_updates_only_region_dword() {
+        let mut state = State::default();
+        let table_at = 0x07ff_f800u32;
+        state.bind_root_if_changed(false, 10, || {});
+        state.bind_root_if_changed(true, 20, || {});
+        // First draw in a hoisted run sends all 4 dwords on both compute and graphics roots.
+        assert_eq!(state.sent.update_constants(true, 3, &[0, 3, table_at, 0]), 0..4);
+        assert_eq!(state.sent.update_constants(false, 2, &[0, 3, table_at, 0]), 0..4);
+        // Next slot on the same pipelines only changes word 1 (region).
+        state.bind_root_if_changed(true, 20, || panic!("compute root rebound"));
+        state.bind_root_if_changed(false, 10, || panic!("graphics root rebound"));
+        assert_eq!(state.sent.update_constants(true, 3, &[0, 4, table_at, 0]), 1..2);
+        assert_eq!(state.sent.update_constants(false, 2, &[0, 4, table_at, 0]), 1..2);
+    }
 }
 
 macro_rules! once {
@@ -2474,6 +2567,7 @@ impl State {
             targets_noted,
             topology,
             topology_set,
+            emulated_topology,
             target_handles,
             depth_handle,
             targets_set,
@@ -2494,6 +2588,11 @@ impl State {
             views,
             host_pipeline,
             host_roots,
+            mesh_run,
+            mesh_split,
+            cache_list,
+            other_cache,
+            upload_share,
             sent: _,
             host_heaps,
             heap_tables,
@@ -2534,6 +2633,7 @@ impl State {
         *targets_noted = None;
         *topology = 0;
         *topology_set = false;
+        *emulated_topology = false;
         target_handles.reuse();
         *depth_handle = 0;
         *targets_set = false;
@@ -2556,6 +2656,11 @@ impl State {
         views.reuse();
         *host_pipeline = 0;
         *host_roots = [0; 2];
+        *mesh_run = None;
+        *mesh_split = false;
+        *cache_list = 0;
+        *other_cache = None;
+        upload_share.clear();
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
@@ -2592,7 +2697,7 @@ impl State {
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
-            self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            self.upload_blocks.push(UploadBlock { start: at, len, copy: None, copy_list: 0 });
         }
     }
 
@@ -2607,11 +2712,16 @@ impl State {
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
+        let (blocks, share) = (&mut self.upload_blocks, &self.upload_share);
+        let block = blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+        let id = list.id();
+        // a copy in another host list serves this one when both are of one split
+        let serves = |other: u64| other == id || (share.contains(&other) && share.contains(&id)); // Self::same_list
+        if block.copy.is_none() || !serves(block.copy_list) {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
+            block.copy_list = id;
         }
         let (buffer, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
@@ -2626,12 +2736,41 @@ impl State {
     /// The title's topology; console-only ones become host lists (see
     /// [`crate::primitive`]).
     fn cache_topology(&mut self, topology: u32) -> bool {
+        if self.emulated_topology {
+            self.emulated_topology = false;
+            self.topology = topology;
+            self.topology_set = true;
+            return host_topology(topology) != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32;
+        }
         if self.topology_set && self.topology == topology {
             return false;
         }
         self.topology = topology;
         self.topology_set = true;
         true
+    }
+
+    /// Marks the active graphics host list as using `TRIANGLELIST` for an emulated mesh draw,
+    /// returning true only when the host list does not already have `TRIANGLELIST` bound.
+    fn need_emulated_topology(&mut self) -> bool {
+        if self.emulated_topology {
+            return false;
+        }
+        self.emulated_topology = true;
+        !(self.topology_set
+            && host_topology(self.topology) == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32)
+    }
+
+    /// Leaves emulated mesh topology state before a non-mesh draw, returning the title topology
+    /// to re-emit if it maps to something other than `TRIANGLELIST`.
+    fn restore_title_topology(&mut self) -> Option<u32> {
+        if !self.emulated_topology {
+            return None;
+        }
+        self.emulated_topology = false;
+        (self.topology_set
+            && host_topology(self.topology) != D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32)
+            .then_some(self.topology)
     }
 
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
@@ -3050,7 +3189,72 @@ impl State {
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
+        self.upload_share.clear();
+        self.other_cache = None;
         self.set_again(list);
+        self.cache_list = list.id();
+    }
+
+    /// As [`Self::replay`], for the split of a hoisted mesh run (`crate::list` `split_for_mesh`):
+    /// `pre`, the host list so far, stays open for the run's dispatches and `list` takes the rest.
+    /// No wait lies between them, so they go to the card in one submission, whose steps fill
+    /// every list's upload memory before any list runs: the copies of upload blocks made in
+    /// either serve both ([`Self::upload_share`]). What `pre` was last given (pipeline, root
+    /// signatures, heaps, root arguments) is kept for its next bind ([`Self::use_list`]).
+    ///
+    /// The part stays: no wait lies between the lists, so the title's memory a table was built
+    /// from cannot change between them, and a table built in either stands in both
+    /// ([`Self::same_list`]).
+    pub(crate) fn replay_split(&mut self, pre: &HostList, list: &HostList) {
+        crate::cardzones::own(list, crate::cardzones::START);
+        if self.upload_share.is_empty() {
+            self.upload_share.push(pre.id());
+        }
+        self.upload_share.push(list.id());
+        self.other_cache = Some(ListCache {
+            list: pre.id(),
+            pipeline: self.host_pipeline,
+            roots: self.host_roots,
+            heaps: self.host_heaps,
+            had: std::mem::take(&mut self.sent.had),
+        });
+        self.set_again(list);
+        self.cache_list = list.id();
+    }
+
+    /// Host lists `a` and `b` are one, or of one split for hoisted mesh runs: they go to the card
+    /// in one submission and land together, so memory one of them holds serves the other.
+    fn same_list(&self, a: u64, b: u64) -> bool {
+        a == b || (self.upload_share.contains(&a) && self.upload_share.contains(&b))
+    }
+
+    /// The next bind is into host list `list`: when it is not the list the bind state is of,
+    /// that state is kept for its list and `list`'s own taken back (the two lists of a hoisted
+    /// mesh run, `crate::list` `split_for_mesh`), or none for a list not seen.
+    fn use_list(&mut self, list: &HostList) {
+        let id = list.id();
+        if self.cache_list == id {
+            return;
+        }
+        let mine = ListCache {
+            list: self.cache_list,
+            pipeline: self.host_pipeline,
+            roots: self.host_roots,
+            heaps: self.host_heaps,
+            had: std::mem::take(&mut self.sent.had),
+        };
+        match self.other_cache.take() {
+            Some(c) if c.list == id => {
+                (self.host_pipeline, self.host_roots, self.host_heaps, self.sent.had) = (c.pipeline, c.roots, c.heaps, c.had);
+            }
+            _ => {
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                self.host_heaps = [0; 2];
+            }
+        }
+        self.other_cache = Some(mine);
+        self.cache_list = id;
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -3065,6 +3269,7 @@ impl State {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
+        self.emulated_topology = false;
         self.input_vertex = None;
         self.input_index = None;
         if self.targets_set {
@@ -3269,6 +3474,11 @@ impl State {
         if !self.bind(list, p, false) {
             return false;
         }
+        if !mesh
+            && let Some(topology) = self.restore_title_topology()
+        {
+            emit_topology(list, topology);
+        }
         if !self.input_buffers(list, p.slots, indexed) {
             return false;
         }
@@ -3446,6 +3656,10 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
+        if list.heaps_left() {
+            self.host_heaps = [0; 2];
+            self.host_roots = [0; 2];
+        }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
@@ -3501,6 +3715,7 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
+            let _ambient = crate::ambient::Binding::stage(&stage.shader.hash);
             // Diagnostics, with the fed heap's check: what the stage's roots
             // and tables ask of the fed heap is this program's.
             #[cfg(feature = "diagnostics")]
@@ -4384,6 +4599,7 @@ impl State {
             return;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            self.clear_dropped_rt_uavs(list);
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
@@ -4441,6 +4657,191 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(stage) = p.stages.first() {
+            crate::ambient::dispatched(list, self, &stage.shader.hash);
+        }
+    }
+
+    /// Zeroes Texture2D UAV outputs of a dropped RT compute pass (one whose
+    /// host PSO was refused, e.g. `0x80070057` on GPUs without DXR 1.1) so
+    /// downstream temporal reflection/GI denoisers read zeros instead of stale
+    /// alias-pool garbage. Strictly skips buffers and depth textures.
+    fn clear_dropped_rt_uavs(&mut self, list: &HostList) {
+        use crate::descriptor::host::{ClearUavKind, texture2d_uav_for_clear};
+        if !clear_dropped_rt_enabled() {
+            return;
+        }
+        let Some(shader) = crate::pipeline::dropped_rt_compute(self.pipeline as This) else {
+            return;
+        };
+        let Some(t) = shader.translated() else {
+            return;
+        };
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+
+        let mut targets = Vec::new();
+        let mut seen = Vec::new();
+        for u in t
+            .used
+            .iter()
+            .filter(|u| u.root == RootType::Table && u.kind == ResourceType::Uav)
+        {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(view) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            let Some((texture, uav_desc, format, kind)) = texture2d_uav_for_clear(&view) else {
+                continue;
+            };
+            let Some(heap) = self.heap_of(handle) else {
+                continue;
+            };
+            if heap.samplers() {
+                continue;
+            }
+            let (Some(host_heap), Some(index)) = (heap.host(), heap.index(handle)) else {
+                continue;
+            };
+            if index >= host_heap.count() {
+                continue;
+            }
+            if host_heap.mirror(index, handle, true).is_none() {
+                continue;
+            }
+            let key = (texture.as_raw() as usize, index);
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            targets.push((
+                texture,
+                uav_desc,
+                format,
+                kind,
+                host_heap.gpu_handle(index),
+                host_heap.heap.clone(),
+            ));
+        }
+        if targets.is_empty() {
+            return;
+        }
+
+        if list.pass_state_left() {
+            self.set_again(list);
+        }
+        if list.heaps_left() {
+            self.host_heaps = [0; 2];
+            self.host_roots = [0; 2];
+        }
+        if self.host_heaps != self.heaps {
+            let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
+            let mut n = 0usize;
+            for &h in &self.heaps {
+                if h != 0
+                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
+                {
+                    list.keep(&host_heap.heap);
+                    if n < heaps.len() {
+                        heaps[n] = Some(host_heap.heap.clone());
+                        n += 1;
+                    }
+                }
+            }
+            if n == 0 {
+                return;
+            }
+            // SAFETY: an open list and live shader-visible descriptor heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps[..n]) };
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+
+        thread_local! {
+            static CLEAR_UAV_CPU_HEAP: std::cell::RefCell<Option<(ID3D12DescriptorHeap, u32)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let needed = targets.len() as u32;
+        CLEAR_UAV_CPU_HEAP.with(|cell| {
+            let mut heap_slot = cell.borrow_mut();
+            if heap_slot.as_ref().is_none_or(|(_, cap)| *cap < needed) {
+                let capacity = needed.max(16);
+                // SAFETY: plain non-shader-visible CBV_SRV_UAV descriptor heap creation.
+                let made = unsafe {
+                    host.device
+                        .CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                            NumDescriptors: capacity,
+                            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                            NodeMask: 0,
+                        })
+                };
+                let Ok(made) = made else {
+                    return;
+                };
+                *heap_slot = Some((made, capacity));
+            }
+            let Some((cpu_heap, _)) = heap_slot.as_ref() else {
+                return;
+            };
+            // SAFETY: plain queries on live heap and device.
+            let (start, step) = unsafe {
+                (
+                    cpu_heap.GetCPUDescriptorHandleForHeapStart().ptr,
+                    host.device
+                        .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                        as usize,
+                )
+            };
+            for (i, (texture, uav_desc, format, kind, gpu_handle, shader_heap)) in
+                targets.iter().enumerate()
+            {
+                list.keep(texture);
+                list.keep(shader_heap);
+                let cpu_handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+                    ptr: start + i * step,
+                };
+                // SAFETY: `cpu_handle` is in a non-shader-visible CBV_SRV_UAV heap,
+                // `gpu_handle` is in the bound shader-visible CBV_SRV_UAV heap, and
+                // `texture` is a live single-sample Texture2D with ALLOW_UNORDERED_ACCESS.
+                unsafe {
+                    host.device.CreateUnorderedAccessView(
+                        texture,
+                        None::<&ID3D12Resource>,
+                        uav_desc.as_ref().map(std::ptr::from_ref),
+                        cpu_handle,
+                    );
+                    match kind {
+                        ClearUavKind::Float => {
+                            list.list.ClearUnorderedAccessViewFloat(
+                                *gpu_handle,
+                                cpu_handle,
+                                texture,
+                                &[0.0; 4],
+                                &[],
+                            );
+                        }
+                        ClearUavKind::Uint => {
+                            list.list.ClearUnorderedAccessViewUint(
+                                *gpu_handle,
+                                cpu_handle,
+                                texture,
+                                &[0; 4],
+                                &[],
+                            );
+                        }
+                    }
+                }
+                // Log once per (shader hash, dimensions, format) for play.log verification.
+                // SAFETY: a plain query on a live resource.
+                let desc = unsafe { texture.GetDesc() };
+                note_cleared_dropped_rt(&shader.hash, desc.Width, desc.Height, format.0, *kind);
+            }
+        });
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -4623,7 +5024,7 @@ impl State {
                 let host: Host = match block {
                     // A view inside a block the list handed out: the
                     // block's bytes in the list's upload memory.
-                    Some(UploadBlock { start, len, copy: Some((buffer, offset, gpu)) })
+                    Some(UploadBlock { start, len, copy: Some((buffer, offset, gpu)), .. })
                         if what != "uav" && (what == "srv" || (gpu + address - start) % 256 == 0) =>
                     {
                         let into = address - start;
@@ -5238,6 +5639,21 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.mesh_emu.is_some()
+            && !crate::pipeline::is_skipped(self.pipeline as This)
+        {
+            let ran = self.dispatch_mesh_emulated(list, p, x);
+            self.queried(list, ran);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -5270,6 +5686,351 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Swaps what the title set for graphics with what it set for compute: an emulated mesh
+    /// program runs as compute (`crate::mesh_emu`) on the graphics bindings, which a bind of
+    /// its compute pipeline reads between two swaps.
+    fn swap_sides(&mut self) {
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+    }
+
+    /// The compute step of an emulated mesh dispatch bound: the mesh stage's bindings (the
+    /// title's graphics ones), the output, the chunk's first group `base`, the dispatch's
+    /// entry of a run's region table (`region`, 0 for none: `crate::mesh_emu` regions) and
+    /// the slot map.
+    fn emulated_compute(
+        &mut self,
+        list: &HostList,
+        e: &crate::pipeline::host::MeshEmuPipe,
+        b: &crate::mesh_emu::Buffers,
+        base: u32,
+        region: u32,
+    ) -> bool {
+        self.swap_sides();
+        let bound = self.bind(list, &e.cs, true);
+        self.swap_sides();
+        if !bound {
+            return false;
+        }
+        let words = [base, region, b.table_at(), 0];
+        // SAFETY: an open list with the compute pipeline's root signature; our buffers live as
+        // long as the process, and the emulation's parameters lie after the mesh stage's.
+        unsafe {
+            self.sent.set(list, true, e.uav_param, Arg::Uav, b.output_gpu);
+            if let Some(param) = e.base_param {
+                self.sent.constants(list, true, param, &words);
+            }
+            if let Some(param) = e.map_param {
+                self.sent.set(list, true, param, Arg::Srv, b.slot_map_gpu);
+            }
+            if let Some(param) = e.ib_param {
+                self.sent.set(list, true, param, Arg::Uav, b.ib_gpu);
+            }
+        }
+        true
+    }
+
+    /// The draw step of an emulated mesh dispatch bound: the pixel stage's bindings, the
+    /// output for the unpack vertex program, its group base and region entry (as
+    /// [`Self::emulated_compute`]'s), triangles.
+    fn emulated_draw(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        e: &crate::pipeline::host::MeshEmuPipe,
+        b: &crate::mesh_emu::Buffers,
+        base: u32,
+        region: u32,
+    ) -> bool {
+        if !self.bind(list, p, false) {
+            return false;
+        }
+        let words = [base, region, b.table_at(), 0];
+        // SAFETY: an open list with the draw's root signature; our buffers live as long as the
+        // process, and the emulation's parameters lie after the pixel stage's.
+        unsafe {
+            self.sent.set(list, false, e.draw_srv_param, Arg::Srv, b.output_gpu);
+            // the mesh vertex mode: the vertex program reads the group as the compute step does
+            if let Some(param) = e.draw_base_param {
+                self.sent.constants(list, false, param, &words);
+            }
+            if let Some(param) = e.draw_map_param {
+                self.sent.set(list, false, param, Arg::Srv, b.slot_map_gpu);
+            }
+            if self.need_emulated_topology() {
+                list.list.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            }
+            if e.indexed {
+                list.list.IASetIndexBuffer(Some(&b.ib_view()));
+            }
+        }
+        if e.indexed {
+            // the title's index buffer is bound again at its next indexed draw
+            self.input_index = None;
+        }
+        self.targets_used(list);
+        true
+    }
+
+    /// Whether the open regions run asked for its list to be split, the ask taken.
+    pub(crate) fn take_mesh_split(&mut self) -> bool {
+        std::mem::take(&mut self.mesh_split)
+    }
+
+    /// The title list was split for the open run (`crate::list` `split_for_mesh`): `pre`
+    /// keeps the hoisted compute dispatches (output back to UAV after slot 1's draw) and
+    /// transfers `mesh_args_held` to `list`, whose draws wait once for all dispatches in `pre`.
+    pub(crate) fn mesh_split_done(&mut self, pre: &HostList, list: &HostList) {
+        let Some(run) = self.mesh_run.as_mut() else { return };
+        run.rekey(list.id(), list.mesh_runs());
+        if pre.take_mesh_args_held() {
+            list.hold_mesh_args();
+        }
+        if let Some(b) = crate::mesh_emu::buffers() {
+            b.output_to_uav(pre);
+            b.before_draw(list);
+        }
+    }
+
+    /// A mesh dispatch of `x` groups by emulation (`crate::mesh_emu`), in chunks the output
+    /// holds. False if it cannot run.
+    fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &HostPipeline, x: u32) -> bool {
+        let Some(e) = p.mesh_emu.as_deref() else { return false };
+        if x == 0 {
+            return true;
+        }
+        self.mesh_run = None;
+        list.end_mesh_runs();
+        let Some(b) = crate::mesh_emu::buffers() else { return false };
+        let cap = if e.ib_param.is_some() {
+            b.indexed_group_cap(e.emu.group_bytes(), e.emu.max_primitives)
+        } else {
+            b.group_cap(e.emu.group_bytes())
+        };
+        if cap == 0 {
+            once!("mesh emulation: a group's slice is larger than the output buffer, dropped");
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("mesh {x} (emulated)"), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("mesh"));
+        let mut base = 0;
+        let mut ran = true;
+        while base < x {
+            let chunk = (x - base).min(cap);
+            if !self.emulated_compute(list, e, b, base, 0) {
+                ran = false;
+                break;
+            }
+            b.before_compute(list);
+            // SAFETY: an open list with the compute step bound.
+            unsafe { list.list.Dispatch(chunk, 1, 1) };
+            b.before_draw(list);
+            let drew = self.emulated_draw(list, p, e, b, base, 0);
+            if drew {
+                // SAFETY: an open list with the draw step bound (and the index buffer, indexed).
+                unsafe {
+                    if e.indexed {
+                        list.list.DrawIndexedInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0, 0);
+                    } else {
+                        list.list.DrawInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0);
+                    }
+                }
+            }
+            b.after_draw(list);
+            if !drew {
+                ran = false;
+                break;
+            }
+            base += chunk;
+        }
+        ran
+    }
+
+    /// The slot of the open run's arguments (`crate::mesh_emu::Run`) for one more
+    /// single-record indirect mesh dispatch, its record at byte `at` of the buffer at host
+    /// address `records`: a new run, its prep recorded here, when none is open on the list for
+    /// that buffer or the open one is full. None if the record is not on 4 bytes or the list
+    /// has no upload memory for the run's table.
+    fn mesh_run_slot(
+        &mut self,
+        list: &HostList,
+        b: &crate::mesh_emu::Buffers,
+        (records, at): (u64, u64),
+        max_primitives: u32,
+        cap: u32,
+        group_bytes: u32,
+    ) -> Option<u32> {
+        if at % 4 != 0 {
+            return None;
+        }
+        if !self.mesh_run.as_ref().is_some_and(|r| r.takes((list.id(), list.mesh_runs(), records))) {
+            self.mesh_run = None;
+            // the open run's arguments back in the common state for the new run's prep
+            list.end_mesh_runs();
+            let key = (list.id(), list.mesh_runs(), records);
+            let run = b.start_run(list, key)?;
+            // (the prep bound a compute root and pipeline of its own)
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.mesh_run = Some(run);
+        }
+        self.mesh_run.as_mut().map(|r| r.add((at / 4) as u32, max_primitives, cap, group_bytes))
+    }
+
+    /// An indirect mesh dispatch by emulation: `max` records `stride` bytes apart in `args` at
+    /// title address `arguments`, the count in `counter` if the title gives one. The prep pass
+    /// turns them into one host dispatch and one draw.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_mesh_emulated(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (stride, max): (u32, u32),
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        counter: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+        why: &dyn Fn(&str),
+    ) -> bool {
+        let Some(e) = p.mesh_emu.as_deref() else { return false };
+        let Some(b) = crate::mesh_emu::buffers() else {
+            why("no mesh emulation buffers");
+            return false;
+        };
+        let cap = if e.ib_param.is_some() {
+            b.indexed_group_cap(e.emu.group_bytes(), e.emu.max_primitives)
+        } else {
+            b.group_cap(e.emu.group_bytes())
+        };
+        let draw_signature = if e.indexed { host_signature(1, 20) } else { host_signature(0, 16) };
+        let (Some(dispatch), Some(draw)) = (host_signature(2, 12), draw_signature) else {
+            why("no host signature (mesh emulation)");
+            return false;
+        };
+        if cap == 0 {
+            why("mesh emulation: a group's slice is larger than the output buffer");
+            return false;
+        }
+        let len = u64::from(stride) * u64::from(max.max(1));
+        // a hoisted run's prep and dispatches are in the list before: the records there
+        let rec = list.mesh_pre().unwrap_or(list);
+        args.refresh(rec, arguments, len, Ask::sized(Who::Indirect, len));
+        if let Some((s, at)) = counter {
+            s.refresh(rec, *at, 4, Ask::sized(Who::Indirect, 4));
+        }
+        rec.keep(&args.buffer);
+        // SAFETY: live host copies.
+        let start = |s: &crate::shadow::Shadow| unsafe { s.buffer.GetGPUVirtualAddress() };
+        let records = (start(args), args.offset(arguments));
+        let count = counter.map(|(s, at)| (start(s), s.offset(*at)));
+        list.keep(&args.buffer);
+        if let Some((s, _)) = counter {
+            list.keep(&s.buffer);
+        }
+        if max == 1 && count.is_none() && crate::perf_flags::mesh_runs()
+            && let Some(slot) = self.mesh_run_slot(list, b, records, e.emu.max_primitives, cap, e.emu.group_bytes())
+        {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect mesh max 1 at {arguments:#x} (emulated) run slot {slot}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("indirect"));
+            let at = u64::from(slot) * crate::mesh_emu::SLOT_BYTES;
+            // with regions the run's prep left the output writable and this dispatch writes a
+            // part of its own: no wait for the draw before; the output is common again at the
+            // run's end (`crate::mesh_emu::release_args`)
+            let regions = self.mesh_run.as_ref().is_some_and(crate::mesh_emu::Run::regions);
+            if regions && let Some(pre) = list.mesh_pre() {
+                // hoisted: the dispatch into the list before, the draw here behind the one wait
+                // at this list's start (`Self::mesh_split_done`)
+                self.use_list(pre);
+                let mut ran = self.emulated_compute(pre, e, b, 0, slot + 1);
+                if ran {
+                    // SAFETY: an open list with the compute step bound; our arguments.
+                    unsafe { pre.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
+                } else {
+                    why("mesh emulation: the compute step could not be bound");
+                }
+                // Always switch bind caches back to `list`, even when the compute bind failed.
+                self.use_list(list);
+                if ran {
+                    ran = self.emulated_draw(list, p, e, b, 0, slot + 1);
+                    if ran {
+                        let draw_at = at + if e.indexed { crate::mesh_emu::DRAW_INDEXED_ARGS_AT } else { crate::mesh_emu::DRAW_ARGS_AT };
+                        // SAFETY: an open list with the draw step bound; our arguments.
+                        unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, draw_at, None, 0) };
+                    }
+                }
+                if ran {
+                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                }
+                return ran;
+            }
+            // the run's second draw: from its third on, hoisted
+            self.mesh_split = regions && slot == 1 && crate::perf_flags::mesh_hoist();
+            let mut ran = self.emulated_compute(list, e, b, 0, if regions { slot + 1 } else { 0 });
+            if ran {
+                if !regions {
+                    b.before_compute(list);
+                } else if slot > 0 {
+                    b.output_to_uav(list);
+                }
+                // SAFETY: an open list with the compute step bound; our arguments.
+                unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
+                b.before_draw(list);
+                ran = self.emulated_draw(list, p, e, b, 0, if regions { slot + 1 } else { 0 });
+                if ran {
+                    let draw_at = at + if e.indexed { crate::mesh_emu::DRAW_INDEXED_ARGS_AT } else { crate::mesh_emu::DRAW_ARGS_AT };
+                    // SAFETY: an open list with the draw step bound; our arguments.
+                    unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, draw_at, None, 0) };
+                }
+                if !regions {
+                    b.after_draw(list);
+                }
+            } else {
+                why("mesh emulation: the compute step could not be bound");
+            }
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            }
+            return ran;
+        }
+        list.end_mesh_runs();
+        if !b.prepare_indirect(list, records, count, stride, max, e.emu.max_primitives, cap) {
+            why("mesh emulation: records or count not on 4 bytes");
+            return false;
+        }
+        // (the prep bound a compute root and pipeline of its own)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect mesh max {max} at {arguments:#x} (emulated)"), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("indirect"));
+        let base = if max > 1 { larp_shader::emit::INDIRECT_SLOT_MAP_FLAG } else { 0 };
+        let mut ran = self.emulated_compute(list, e, b, base, 0);
+        if ran {
+            b.before_compute(list);
+            // SAFETY: an open list with the compute step bound; our arguments.
+            unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, 0, None, 0) };
+            b.before_draw(list);
+            ran = self.emulated_draw(list, p, e, b, base, 0);
+            if ran {
+                // SAFETY: an open list with the draw step bound; our arguments.
+                let at = if e.indexed { crate::mesh_emu::DRAW_INDEXED_ARGS_AT } else { crate::mesh_emu::DRAW_ARGS_AT };
+                unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, at, None, 0) };
+            }
+            b.after_draw(list);
+        } else {
+            why("mesh emulation: the compute step could not be bound");
+        }
+        b.after_indirect(list);
+        if ran {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        ran
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -5709,7 +6470,7 @@ impl State {
         };
         let stands = built.made
             && built.part == self.part
-            && built.list == list.id()
+            && self.same_list(built.list, list.id())
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
@@ -5732,7 +6493,7 @@ impl State {
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
-                && built.list == list.id()
+                && self.same_list(built.list, list.id())
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
@@ -7005,6 +7766,9 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            if kind == DISPATCH {
+                self.clear_dropped_rt_uavs(list);
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -7054,6 +7818,10 @@ impl State {
             },
             None => None,
         };
+        if kind == MESH && p.mesh_emu.is_some() {
+            return self.execute_indirect_mesh_emulated(list, p, (stride, max), &args, arguments, counter.as_ref(), &why);
+        }
+        list.end_mesh_runs();
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -7656,6 +8424,7 @@ fn readable(
             #[cfg(not(feature = "diagnostics"))]
             let _ = aliased;
             if let Some(copy) = &side.copy {
+                crate::ambient::seen(*resource, copy, false);
                 // Read through a view in another format by a command that
                 // also writes it (`CS_ScreenProbes_PrefilterRadianceMips`):
                 // the command's use of it is the write, as the console
@@ -7708,6 +8477,7 @@ fn readable(
                 crate::skinstat::written(*resource as usize, &d);
             }
             if let Some(copy) = &side.copy {
+                crate::ambient::seen(*resource, copy, true);
                 list.uses(*resource as This, copy, UNORDERED_ACCESS);
                 match &side.twin {
                     // Unordered access to a depth texture is its colour
@@ -7859,15 +8629,20 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
     }
 }
 
-fn emit_topology(list: &HostList, topology: u32) {
-    let host = match topology {
-        RECTANGLES => 4,
-        TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
-            once!(topology, "topology: a console topology is drawn as a triangle list");
-            4
+fn host_topology(topology: u32) -> u32 {
+    match topology {
+        RECTANGLES | TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP => {
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST.0 as u32
         }
         t => t,
-    };
+    }
+}
+
+fn emit_topology(list: &HostList, topology: u32) {
+    if matches!(topology, TRIANGLE_FAN | LINE_LOOP | QUADS | QUAD_STRIP) {
+        once!(topology, "topology: a console topology is drawn as a triangle list");
+    }
+    let host = host_topology(topology);
     // SAFETY: an open list.
     unsafe {
         list.list
@@ -8514,6 +9289,84 @@ mod picks_tests {
 
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
+        );
+    }
+}
+
+/// Whether Texture2D UAV outputs of dropped RT compute passes are cleared to
+/// zero (`LARP_CLEAR_DROPPED_RT`). Defaults to ON when the host lacks DXR 1.1
+/// (`RaytracingTier < 1.1`), OFF elsewhere; `0`/`off`/`false` disables for A/B.
+fn clear_dropped_rt_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let missing_dxr_1_1 = crate::host::host().is_some_and(|h| {
+            crate::host::raytracing_tier(&h.device).unwrap_or(0)
+                < windows::Win32::Graphics::Direct3D12::D3D12_RAYTRACING_TIER_1_1.0
+        });
+        let on = clear_dropped_rt_for(
+            missing_dxr_1_1,
+            std::env::var("LARP_CLEAR_DROPPED_RT").ok().as_deref(),
+        );
+        if on {
+            tracing::info!(
+                default = missing_dxr_1_1,
+                "dropped RT compute: Texture2D UAV outputs will be cleared to zero (LARP_CLEAR_DROPPED_RT)"
+            );
+        }
+        on
+    })
+}
+
+fn clear_dropped_rt_for(missing_dxr_1_1: bool, override_val: Option<&str>) -> bool {
+    match override_val.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => missing_dxr_1_1,
+    }
+}
+
+fn note_cleared_dropped_rt(
+    shader: &str,
+    width: u64,
+    height: u32,
+    format: i32,
+    kind: crate::descriptor::host::ClearUavKind,
+) {
+    static LOGGED: std::sync::Mutex<Option<std::collections::HashSet<(String, u64, u32, i32)>>> =
+        std::sync::Mutex::new(None);
+    let mut guard = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    let set = guard.get_or_insert_with(std::collections::HashSet::new);
+    if set.len() < 64 && set.insert((shader.to_owned(), width, height, format)) {
+        tracing::info!(
+            shader,
+            width,
+            height,
+            dxgi_format = format,
+            ?kind,
+            "dropped RT compute: cleared Texture2D UAV to zero (first hit)"
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clear_dropped_rt_policy_table() {
+    for (missing_dxr, override_val, expected) in [
+        (false, None, false),
+        (true, None, true),
+        (false, Some(""), false),
+        (true, Some(""), true),
+        (false, Some("1"), true),
+        (false, Some("true"), true),
+        (false, Some("ON"), true),
+        (true, Some("0"), false),
+        (true, Some("false"), false),
+        (true, Some("OFF"), false),
+    ] {
+        assert_eq!(
+            clear_dropped_rt_for(missing_dxr, override_val),
+            expected,
+            "missing_dxr={missing_dxr} override={override_val:?}"
         );
     }
 }

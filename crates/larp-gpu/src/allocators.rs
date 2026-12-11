@@ -30,7 +30,29 @@ use windows::Win32::Graphics::Direct3D12::*;
 /// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+/// The list type of a kind: the copy kind's is [`copy_type`].
+fn kind_type(kind: usize) -> D3D12_COMMAND_LIST_TYPE {
+    if kind == COPY { copy_type() } else { D3D12_COMMAND_LIST_TYPE_DIRECT }
+}
+
+/// The type of the layer's copy queue and its lists: a copy queue, or with
+/// `LARP_COPY_QUEUE=compute` or `direct` a queue of that type, which on a
+/// host whose copy queue is a slow engine of its own (RADV's SDMA) runs the
+/// copies on the compute or graphics ring.
+pub(crate) fn copy_type() -> D3D12_COMMAND_LIST_TYPE {
+    static TYPE: std::sync::OnceLock<D3D12_COMMAND_LIST_TYPE> = std::sync::OnceLock::new();
+    *TYPE.get_or_init(|| {
+        let t = match std::env::var("LARP_COPY_QUEUE").as_deref() {
+            Ok("compute") => D3D12_COMMAND_LIST_TYPE_COMPUTE,
+            Ok("direct") => D3D12_COMMAND_LIST_TYPE_DIRECT,
+            _ => D3D12_COMMAND_LIST_TYPE_COPY,
+        };
+        if t != D3D12_COMMAND_LIST_TYPE_COPY {
+            tracing::info!(kind = ?t, "host queues: the layer's copies on a queue of this type (LARP_COPY_QUEUE)");
+        }
+        t
+    })
+}
 
 /// One allocator and what it is used for.
 struct Pooled {
@@ -242,7 +264,7 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             };
             crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
             // SAFETY: plain object creation.
-            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
+            let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(kind_type(kind)) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
             Arc::new(Pooled { allocator, kind, state: Mutex::default() })
         }
@@ -265,14 +287,14 @@ pub(crate) fn open(kind: usize, list: &ID3D12GraphicsCommandList) -> windows::co
 pub(crate) fn create(kind: usize, device: &ID3D12Device) -> windows::core::Result<(Lease, ID3D12GraphicsCommandList)> {
     // SAFETY: plain object creation, on an allocator of its type no other
     // list is recording on.
-    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, KINDS[kind], allocator, None) })
+    open_with(kind, |allocator| unsafe { device.CreateCommandList(0, kind_type(kind), allocator, None) })
 }
 
 /// A new list of `kind`, closed, on no allocator ([`open`] opens it).
 pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::Result<ID3D12GraphicsCommandList> {
     use windows::core::Interface;
     // SAFETY: plain object creation.
-    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, KINDS[kind], D3D12_COMMAND_LIST_FLAG_NONE) }
+    unsafe { device.cast::<ID3D12Device4>()?.CreateCommandList1(0, kind_type(kind), D3D12_COMMAND_LIST_FLAG_NONE) }
 }
 
 const USED: usize = 0;

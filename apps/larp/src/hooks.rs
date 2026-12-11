@@ -229,6 +229,69 @@ pub fn audio_mix_unlock(blake3_hex: &str, base: usize) {
     }
 }
 
+/// What `LARP_RT_FALLBACK` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RtFallbackAsked {
+    /// The title as it is (unset, `0`, `off`).
+    Off,
+    /// The top-level structure reads as absent (`1`, `on`).
+    Tlas,
+    /// That, and no BVH builds, rehydrations or copies (`no-bvh`).
+    NoBvh,
+}
+
+/// `LARP_RT_FALLBACK`, as [`larp_core::switch::word_in`] reads it.
+pub(crate) fn rt_fallback_asked(value: Option<&std::ffi::OsStr>) -> RtFallbackAsked {
+    match larp_core::switch::word_in("LARP_RT_FALLBACK", value, &["0", "off", "1", "on", "no-bvh"]) {
+        Some("1" | "on") => RtFallbackAsked::Tlas,
+        Some("no-bvh") => RtFallbackAsked::NoBvh,
+        _ => RtFallbackAsked::Off,
+    }
+}
+
+/// The title's own lighting without ray tracing, when `LARP_RT_FALLBACK`
+/// asks for it (`larp_game::hooks::RtFallback`): every ask whether the
+/// top-level structure is there is answered no, and with `no-bvh` the
+/// title's BVH builds, rehydrations and copies are skipped too. All the
+/// sites are compared first; one that differs leaves the title as it is.
+/// Call before the title runs.
+pub fn rt_fallback(blake3_hex: &str, base: usize) {
+    let asked = rt_fallback_asked(std::env::var_os("LARP_RT_FALLBACK").as_deref());
+    if asked == RtFallbackAsked::Off {
+        return;
+    }
+    let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.rt_fallback) else {
+        tracing::warn!("LARP_RT_FALLBACK: no sites for this build; the title keeps its ray-traced lighting");
+        return;
+    };
+    let mut patches = vec![f.tlas_absent];
+    if asked == RtFallbackAsked::NoBvh {
+        patches.extend_from_slice(f.bvh_work);
+    }
+    // SAFETY: the image is mapped at `base`; each site's bytes are read.
+    let found = |p: &larp_game::hooks::BytePatch| unsafe { std::slice::from_raw_parts((base + p.rva) as *const u8, p.old.len()) };
+    if let Some(p) = patches.iter().find(|p| found(p) != p.old || p.new.len() != p.old.len()) {
+        tracing::warn!(
+            "LARP_RT_FALLBACK: title+{:#x} is {:02x?}, not the code the table names; the title keeps its ray-traced lighting",
+            p.rva,
+            found(p)
+        );
+        return;
+    }
+    for p in &patches {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, the bytes compared above, the same length; no title code
+        // runs yet.
+        if let Err(e) = unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+            panic!("LARP_RT_FALLBACK: title+{:#x} not patched after it was compared: {e}", p.rva);
+        }
+    }
+    tracing::info!(
+        "LARP_RT_FALLBACK: the title's lighting without ray tracing{}",
+        if asked == RtFallbackAsked::NoBvh { ", and no BVH builds, rehydrations or copies" } else { "" }
+    );
+}
+
 /// Detours the title's spatial audio endpoint initializer
 /// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
 /// default endpoint and fall back to a working spatial render endpoint.
@@ -252,12 +315,13 @@ pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
     }
 }
 
-/// Computes the 2 MiB-aligned UI memory pool size for two 3840x2160 legacy UI
-/// surfaces plus two `w x h` RGBA8 64 KiB-tiled (`SW_64KB_D_X`, 128x128 px/tile)
-/// UI targets. The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
+/// Computes the 2 MiB-aligned UI memory pool size for two legacy UI surfaces
+/// and two UI targets, all of the output's `w x h` (the settings give the
+/// legacy UI the output's size: `larp_hle::settings`), RGBA8 64 KiB-tiled
+/// (`SW_64KB_D_X`, 128x128 px/tile). The title asserts at `+0x247AF2D` that at most `0x1FFFFF` bytes
 /// remain unused in this pool (Issues #7 & #14).
 pub fn ui_pool_bytes_for(w: u32, h: u32) -> u32 {
-    ui_pool_bytes_for_layout((3840, 2160), (w, h))
+    ui_pool_bytes_for_layout((w, h), (w, h))
 }
 
 pub(crate) fn ui_pool_bytes_for_layout(legacy: (u32, u32), output: (u32, u32)) -> u32 {
@@ -399,8 +463,9 @@ pub fn ui_pool_for_resolution(blake3_hex: &str, base: usize, series_s: bool, (w,
     if blake3_hex != RETAIL_BUILD {
         return;
     }
-    // Stock Series X @ 3840x2160 (legacy flag 0) and Stock Series S @ 1920x1080 need no patch.
-    if (!series_s && (w, h) == (3840, 2160)) || (series_s && (w, h) == (1920, 1080)) {
+    // Stock Series X @ 3840x2160 (legacy flag 0) needs no patch. Series S @ 1920x1080 does now: its
+    // stock pool holds 4K legacy surfaces, and the legacy UI takes the output's size.
+    if !series_s && (w, h) == (3840, 2160) {
         return;
     }
     let pool = ui_pool_bytes_for(w, h);
@@ -455,11 +520,14 @@ mod ui_pool_tests {
 
     #[test]
     fn ui_pool_matches_known_console_and_1440p_sizes() {
-        assert_eq!(ui_pool_bytes_for(1920, 1080), 0x0520_0000); // 82 MiB (exact Series S stock)
-        assert_eq!(ui_pool_bytes_for(2560, 1440), 0x05E0_0000); // 94 MiB (exact Darner 1440p)
-        assert_eq!(ui_pool_bytes_for(3840, 2160), 0x0800_0000); // 128 MiB (exact Darner 4K S)
-        assert_eq!(ui_pool_bytes_for(1664, 936), 0x04E0_0000); // 78 MiB
-        assert_eq!(ui_pool_bytes_for(1280, 720), 0x0480_0000); // 72 MiB
+        // Two 4K legacy surfaces plus two output targets (the stock Series S layout).
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (1920, 1080)), 0x0520_0000); // 82 MiB (Series S stock)
+        assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (2560, 1440)), 0x05E0_0000); // 94 MiB (Darner 1440p)
+        // The legacy UI at the output's size: four output-sized surfaces.
+        assert_eq!(ui_pool_bytes_for(1920, 1080), 34 << 20);
+        assert_eq!(ui_pool_bytes_for(2560, 1440), 60 << 20);
+        assert_eq!(ui_pool_bytes_for(3840, 2160), 128 << 20);
+        assert_eq!(ui_pool_bytes_for(1280, 720), 16 << 20);
         assert_eq!(ui_pool_bytes_for_layout((5160, 2160), (3440, 1440)), 128 << 20);
         assert_eq!(ui_pool_bytes_for_layout((3840, 2160), (3440, 1440)), 106 << 20);
         assert_eq!(ui_pool_bytes_for_layout((7680, 2160), (5120, 1440)), 188 << 20);
@@ -467,13 +535,35 @@ mod ui_pool_tests {
     }
 }
 
+#[cfg(test)]
+mod alias_pool_tests {
+    use super::ALIAS_PAGES;
+
+    #[test]
+    fn alias_pool_count_survives_the_titles_32_bit_shift() {
+        // The page allocation does `mov ecx, count; shl ecx, 16` and then
+        // asks for `(bytes + 0xFFFF) >> 16` pages: the count must come back.
+        let bytes = ALIAS_PAGES.checked_mul(1 << 16).expect("count fits the title's 32-bit bytes");
+        assert_eq!((u64::from(bytes) + 0xFFFF) >> 16, u64::from(ALIAS_PAGES));
+        // The most bytes of aliased resources at one step seen on Series X
+        // at 3840x2160 with every quality option at ultra (#4585).
+        assert!(u64::from(ALIAS_PAGES) << 16 >= 0x975D_0000);
+    }
+}
+
 /// The write-combined heap's size given to the title in place of the
 /// console's: the most its allocator's u32 offsets hold, on the heap's
 /// 2 MiB pages.
 const WC_HEAP: u64 = 0xF000_0000;
-/// The alias pool's pages given to the title in place of the console's
-/// (2 GiB): the title turns the count into bytes in 32 bits.
-const ALIAS_PAGES: u32 = 0x8000;
+/// The alias pool's pages given to the title in place of the console's:
+/// the most the title's count holds, since its page allocation turns the
+/// count into bytes with a 32-bit `shl 16` (4 GiB less one page). The
+/// pages are a reserved section never committed (`larp_hle`
+/// `alias_pool_pages`), so the count costs addresses, not memory. 2 GiB
+/// was not enough for Series X at 3840x2160 with every quality option at
+/// ultra: the placer (`+0x2473E20`) wanted 0x975D0000 bytes and broke at
+/// `+0x2473E88` on every start (#4585).
+const ALIAS_PAGES: u32 = 0xFFFF;
 
 /// `xmem_extheap_alloc_vfn` and `xmem_extheap_free_vfn` as they were.
 static WC_HEAP_ALLOC: AtomicUsize = AtomicUsize::new(0);
@@ -1364,8 +1454,10 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    crate::beacon::building(true);
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
+    crate::beacon::building(false);
     result
 }
 
@@ -1393,12 +1485,21 @@ pub fn render_phases_create(blake3_hex: &str, base: usize) {
 /// `frame_game_state_ingame_tick_q` as it was.
 static INGAME_TICK: AtomicUsize = AtomicUsize::new(0);
 
-/// In place of `frame_game_state_ingame_tick_q(state)`: the function,
-/// between the driver's sleep with the start of a frame's simulation and
-/// that simulation's end (`larp_gpu::reflex`).
+/// In place of `frame_game_state_ingame_tick_q(state)`: the driver's Anti-Lag
+/// 2 update just before the tick reads the pad (`larp_gpu::antilag`), then
+/// the driver's sleep with the start of a frame's simulation and that
+/// simulation's end (`larp_gpu::reflex`).
+///
+/// Anti-Lag 2 goes first, as the SDK asks for its `Update` immediately
+/// before the input is read. The two are never on together on one card (a
+/// card has NVAPI's driver or AMD's, not both), but the order stays fixed
+/// for the day one does.
 extern "system" fn ingame_ticking(state: usize) -> usize {
     // SAFETY: the function as it was; its caller passes the state alone.
     let original: extern "system" fn(usize) -> usize = unsafe { std::mem::transmute(INGAME_TICK.load(Ordering::Acquire)) };
+    crate::beacon::ingame_tick();
+    #[cfg(windows)]
+    larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
     let result = original(state);
     larp_hle::reflex::tick_end();
@@ -1416,6 +1517,7 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    crate::beacon::frame_posted();
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();
@@ -1437,6 +1539,9 @@ pub fn reflex(blake3_hex: &str, base: usize) {
         ("frame_game_state_ingame_tick_q", hooks.and_then(|h| h.ingame_tick), ingame_ticking as *const () as usize, &INGAME_TICK, NO_TICK),
         ("frame_post_frame_token", hooks.and_then(|h| h.post_frame_token), frame_token_posting as *const () as usize, &POST_FRAME_TOKEN, NO_POST),
     ];
+    if let Some(f) = hooks.and_then(|h| h.focus) {
+        crate::beacon::focus_at(base + f.packed, base + f.scale);
+    }
     for (name, function, replacement, original, without) in places {
         let Some(f) = function else {
             tracing::warn!("hook: none for this build ({name}): {without}");
@@ -3069,6 +3174,37 @@ mod tests {
 
         let already_silent = AtomicBool::new(true);
         assert!(!should_report_audio_change(&already_silent, false, true));
+    }
+
+    #[test]
+    fn rt_fallback_reads_its_words() {
+        use super::{RtFallbackAsked as A, rt_fallback_asked as asked};
+        use std::ffi::OsStr;
+        assert_eq!(asked(None), A::Off);
+        for v in ["", "0", "off", " OFF ", "bogus"] {
+            assert_eq!(asked(Some(OsStr::new(v))), A::Off, "{v:?}");
+        }
+        for v in ["1", "on", "On "] {
+            assert_eq!(asked(Some(OsStr::new(v))), A::Tlas, "{v:?}");
+        }
+        assert_eq!(asked(Some(OsStr::new("NO-BVH"))), A::NoBvh);
+    }
+
+    #[test]
+    fn rt_fallback_sites_are_whole_and_change_only_what_they_say() {
+        let f = larp_game::hooks::hooks(super::RETAIL_BUILD).and_then(|h| h.rt_fallback).expect("the build's entry");
+        // `xor eax, eax; ret` over the entry; the rest of the bytes as they were.
+        assert_eq!(&f.tlas_absent.new[..3], &[0x31, 0xC0, 0xC3]);
+        assert_eq!(f.tlas_absent.new.len(), f.tlas_absent.old.len());
+        assert_eq!(f.tlas_absent.new[3..], f.tlas_absent.old[3..]);
+        assert_eq!(f.bvh_work.len(), 6);
+        for p in f.bvh_work {
+            assert_eq!(p.new.len(), p.old.len(), "title+{:#x}", p.rva);
+            // Only the `test` (0x85) becomes `xor` (0x31), with the same registers and jump.
+            let changed: Vec<usize> = (0..p.old.len()).filter(|&i| p.old[i] != p.new[i]).collect();
+            assert_eq!(changed.len(), 1, "title+{:#x}", p.rva);
+            assert_eq!((p.old[changed[0]], p.new[changed[0]]), (0x85, 0x31), "title+{:#x}", p.rva);
+        }
     }
 
     #[test]

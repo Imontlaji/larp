@@ -19,19 +19,20 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
   - **`series-s.cmd`** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
   - **`series-x.cmd`** defaults to `3840x2160` (4K) output (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
   - **Playing Series X below 4K (to reduce VRAM usage):** You can set output resolution to `2560x1440` (`1440p`), `1920x1080` (`1080p`), `1664x936` (`936p`), or `1280x720` (`720p`) via **`F10` → Picture → `Resolution`** (requires restart), `settings.ini` (`resolution = 1440p`), or `$env:LARP_RESOLUTION = '1440p'`. The retail UI pool (`+0x247AD4A`) is patched automatically so HUD/menus stay scaled properly while render-target/G-buffer VRAM drops substantially. Combine with **`--card-budget <MB>`** / **`--stream-budget <MB>`** or **`Texture Detail`** in `F10` if needed.
-  - **Custom output sizes:** `LARP_RESOLUTION` accepts only the seven listed output sizes (plus `4k`/`2160p`, `1440p`, `1080p`, `936p`, and `720p` aliases); arbitrary sizes such as `854x480` are ignored. For a smaller internal render, keep a supported output size and lower **`Upscaler Scale`** in `F10`.
   - When you press **`Alt + Enter`** for Borderless Fullscreen, the window stretches cleanly to fill your monitor.
 
 ---
 
 ### 3. How do I go Fullscreen?
-Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way every time, add `$env:LARP_DISPLAY_MODE = 'borderless'` to `Larp\bin\launch.ps1`.
+- Press **`Alt + Enter`** at any time in-game to toggle Borderless Fullscreen.
+- Or, in LarpCity's `larp.exe`, add `$env:LARP_DISPLAY_MODE = 'borderless'` inside `Larp\bin\launch.ps1` to start in Borderless Fullscreen automatically every time.
 
 ---
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
-- **Windows may be hiding the file extensions.** Look for `configure`, `series-s` and `series-x` in your `Larp\` folder.
-- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcity/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Larp\` folder. See [which release to download](releases.md).
+Two possibilities:
+1. **Windows hides file extensions by default:** Look for files simply named **`configure`**, **`series-s`**, and **`series-x`** (with gear/command icons) in your `Larp\` folder.
+2. **You downloaded the GitHub *Source code* ZIP instead of the release FULL ZIP:** Always download the **`...-FULL.zip`** asset from [**Releases**](https://github.com/larpcity/larp/releases/latest) (not "Source code (zip)"). The FULL zip contains the complete `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, and `bin\shader-replace\`). Use the smaller **`...-UPDATE.zip`** only when updating an existing `Larp\` folder.
 
 ---
 
@@ -51,9 +52,9 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 ### 6. Why does my game crash after 5–10 minutes on an 8 GB GPU (e.g., RTX 3070 Laptop / 4060), or have random frame drops while driving?
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
-  2. Open `Larp\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
+  2. Launch with **`series-s.cmd`** and leave **`stream_budget = default`** in `Larp\options.ini`: on cards under 10 GiB larp already lowers the streaming budget to a third of the card's memory (about 2500 MB on an 8 GB card; `play.log` says `the title's pool budget lowered from ...`). Do not set it lower: a starved stream budget leaves textures missing or popping in and can crash at `+0x2279daa` during scripted streaming waits (see [Troubleshooting](troubleshooting-and-crashes.md#3-diagnosing-exit--2147483645-0x80000003-by-exact-crash-offset)).
   3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
-  4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
+  4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB). Windows counts all of larp's graphics-card memory in its commit, so larp's commit is about RAM in use + VRAM in use (see [Troubleshooting](troubleshooting-and-crashes.md#f-high-memory-use-commit-and-the-page-file)).
 - **Stutters / frame drops in new areas:**
   - Update to **v1.1.11+** (or **v1.1.11-amd** on AMD), which includes `drawn-pipelines.txt` hot-PSO residency (eliminates first-use driving hitches from launch #2 onward on 16–32 GB PCs), the `v1.1.9` CPU/frame-time speedups (+12% FPS, -41% spikes), the `v1.1.8` RAM leak (`#795`/`#826`) and 5-second GPU settle hitch (`#464`) fixes, and decoupled XMA audio (`#515` + `LARP_AUDIO_LOCK=1`).
   - Optional tuning flags that **actually exist in `larp`**: `LARP_PIPELINE_WAIT_MS=8` (8 ms per-frame graphics pipeline wait budget), `LARP_KEPT_MIPS_MB=512` (8–12 GB VRAM relief), `LARP_KEEP_GRAPHICS_PIPELINES=1` (keep *all* ~100k warmed graphics PSOs — **64 GB+ RAM only**), and `LARP_WAIT_SPIN_US=50` (opt-in polling for all title-imported non-alertable single-object waits; no caller-RVA filter yet; set it in the process environment before launch; off by default, capped at 200 µs; start at 50 µs and benchmark the same route because longer spins can hurt frame time). Finite wait timeouts can be extended by the configured spin window plus one in-flight polling call. *(The older `LARP_WAIT_SPIN` name without `_US`, plus flags copied from other chats/forks such as `LARP_SUBMIT_SPLIT`, `LARP_PASSES_HOT`, `LARP_QUIET_WAITS`, `LARP_TEXTURE_ROOM_PERCENT`, or `LARP_KEEP_PIPELINES`, remain no-ops in `larp`.)*
@@ -63,10 +64,8 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 ---
 
 ### 7. How do I switch between Gamepad and Keyboard/Mouse?
-Both work at the same time by default: press a controller button or move the mouse.
-
-- **To use only one:** set **Input mode** under `F10` → Controls → Controller and restart the game, or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. The button icons can be changed beside it in `F10`.
-- **Mouse camera:** the mouse moves the camera directly. Set `LARP_MOUSE_CAMERA=stick` to emulate the right stick instead.
+- **Automatic (default, `LARP_CONTROLS=auto`):** Both controller and keyboard/mouse work at the same time — just press a button on your controller or move the mouse. Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`) is on by default in `v1.1.10+` (set `LARP_MOUSE_CAMERA=stick` to restore emulated right-stick).
+- **Force Gamepad-only or KBM-only:** Pick **Input mode** (`Auto` / `Keyboard & Mouse` / `Gamepad`) under **`F10` → Controls → Controller** (takes effect on next start), or set `$env:LARP_CONTROLS = 'pad'` (or `'mnk'`) in `Larp\bin\launch.ps1`. You can also choose button prompt icons (`Auto`, `Xbox`, `PlayStation`, `Keys`) right beside it in `F10`.
 
 ---
 
@@ -77,16 +76,14 @@ Both work at the same time by default: press a controller button or move the mou
 ---
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
-LarpCity started from the `src.zip` that CNF published in its Fluxer announcements (commit `1c2a608`, `GPL-3.0-or-later`). The [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch holds that source unmodified, and every change since is in the commit history of `main`.
-
-If you'd rather not run a prebuilt `.exe`, [build it from source](../README.md#building-from-source).
+- The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
+- The [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
+- Every single line added in LarpCity (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
 
 ---
 
 ### 10. Can I disable lens flares or the vignette effect?
-No setting is confirmed to turn either off. The **Untested** option **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, `0`–`4`) only lowers the resolution of lens flares, and it is not a verified fix for HDR or frame-generation artifacts.
-
-To report such an artifact, include your Larp build, GPU and driver, HDR state and frame-generation mode, and say whether it goes away with HDR or frame generation off.
+Yes, on game build 1.0.2.1. The `F10` menu has a **Vignette** row (`vignette` in `settings.ini`) that leaves out the darkened corners and edges, and experimental **Lens flares** (`lens_flares`) and **Film grain** (`film_grain`) rows; the last two are not yet confirmed in game. Each is on by default (the title's own look), changes while playing, and is set in the menu or `settings.ini` only (no variable). **Motion blur** has its own rows (`motion_blur`, `motion_blur_limit`, `motion_blur_scale`). There is no switch yet for depth of field or chromatic aberration. The **Untested** option **Lens flare resolution shift** (`lens_flares_screen_res_div_exponent`, values `0`–`4`) is a resolution control, not an on/off switch. For a useful bug report, include the Larp build, GPU/driver, HDR state, frame-generation mode, and a comparison with the row at its default.
 
 ---
 

@@ -186,6 +186,16 @@ impl Lower<'_> {
         if regs.is_empty() {
             return zero;
         }
+        if super::super::movrels_chain() {
+            // the linear chain: NVIDIA's compiler (vkd3d-proton, 1080 Ti) faults on some trees
+            let mut r = zero;
+            for (k, &x) in regs.iter().enumerate() {
+                let kk = self.s.m.i32(k as u32);
+                let is = self.s.m.cmp(c, pred::EQ, m0, kk);
+                r = self.s.m.select(c, is, x, r);
+            }
+            return r;
+        }
         let levels = regs.len().next_power_of_two().trailing_zeros();
         let (mut level, one) = (regs, self.s.m.i32(1));
         for bit in 0..levels {
@@ -313,6 +323,7 @@ mod tests {
                 outputs: Vec::new(),
                 prims: Vec::new(),
                 mesh_stride: 0,
+                emulate_mesh: false,
             })
             .expect("lower");
             let mut dxil = l.dxil;
@@ -323,6 +334,7 @@ mod tests {
             }
             HostShader {
                 stage: HwStage::Cs,
+                mesh_emu: None,
                 dxil,
                 user_data: l.user_data,
                 static_samplers: Vec::new(),

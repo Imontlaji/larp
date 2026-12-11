@@ -304,11 +304,13 @@ mod gpu {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh_stride: 0,
+            emulate_mesh: false,
         })
         .expect("lower");
         check(&l);
         let shader = HostShader {
             stage: HwStage::Cs,
+            mesh_emu: None,
             dxil: l.dxil,
             user_data: l.user_data,
             static_samplers: Vec::new(),

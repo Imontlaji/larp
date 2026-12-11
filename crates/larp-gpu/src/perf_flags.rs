@@ -23,6 +23,71 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Default null views of the slot's last shape (`crate::descriptor::host` `null_default`): on unless
+/// `LARP_NULL_SHAPE=0`. A slot whose view has ended was made a null 2D view whatever its shaders read it as; a
+/// texture array, cube or 3D instruction (or a buffer load) meeting a 2D descriptor is a mismatch NVIDIA faults on
+/// (Xid 13 TEX LAYOUT) and AMD tolerates.
+pub(crate) fn null_shape() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_NULL_SHAPE").is_ok_and(|v| v.trim() != "0") || std::env::var("LARP_NULL_SHAPE").is_err();
+        tracing::info!(on, "descriptors: default null views of the slot's last view shape (LARP_NULL_SHAPE, on unless 0)");
+        on
+    })
+}
+
+/// Mesh vertex mode drawn indexed (`crate::pipeline::host` `mesh_vertex_mode`): each vertex computed once, from
+/// the index buffer the compute step writes, not once per corner. On unless `LARP_MESH_FAST_INDEXED=0`; pipelines
+/// whose pixel program reads a per-primitive value or barycentric weights keep the corner draw.
+pub(crate) fn mesh_fast_indexed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_FAST_INDEXED").map_or(true, |v| v.trim() != "0");
+        tracing::info!(on, "perf: mesh vertex mode drawn indexed (LARP_MESH_FAST_INDEXED, on unless 0)");
+        on
+    })
+}
+
+/// Runs of single-record indirect mesh dispatches share one prep pass (`crate::mesh_emu::Run`):
+/// on unless `LARP_MESH_RUNS=0`.
+pub(crate) fn mesh_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_RUNS", "one prep pass a run of single-record indirect mesh dispatches")
+}
+
+/// Each dispatch of a run (`crate::mesh_emu::Run`) writes its own part of the output, so its
+/// compute step does not wait for the draw before it: on unless `LARP_MESH_REGIONS=0`.
+pub(crate) fn mesh_regions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_REGIONS", "each mesh dispatch of a run its own part of the output")
+}
+
+/// `LARP_MESH_HOIST` (on unless `0`/`off`): a regions run of three or more draws records its
+/// dispatches into the host list before (kept open) and its draws into a new one, one wait
+/// between them (`crate::list` `split_for_mesh`): the dispatches run together, not one draw at a
+/// time.
+pub(crate) fn mesh_hoist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_HOIST", "a mesh run's dispatches ahead of its draws, one wait")
+}
+
+/// `LARP_MESH_REGION_CHECK=1`: the count of a run's dispatches cut short because the output was
+/// full (`crate::mesh_emu` regions) is read back at each run's end and logged when it grows.
+pub(crate) fn mesh_region_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_REGION_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Mesh vertex mode (`crate::pipeline::host` `mesh_emulation`): off unless `LARP_MESH_FAST=1`.
+pub(crate) fn mesh_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_MESH_FAST").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: mesh vertex mode, the mesh program as the vertex program of its draw (LARP_MESH_FAST, off unless 1)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

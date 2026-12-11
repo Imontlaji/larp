@@ -400,6 +400,12 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64, state: &PadState) {
 
 /// After each present (`larp_gpu::queue::on_present`).
 pub(super) fn presented() {
+    // Each frame's place on a replay's timeline (seconds from the control anchor, -1 before it),
+    // for the profiler's per-frame report (tools/bench/framereport.py).
+    larp_tracy::plot!(
+        "c seconds",
+        super::script::anchor().map_or(-1.0, |a| a.elapsed().as_secs_f64())
+    );
     if !collecting() {
         return;
     }

@@ -39,6 +39,7 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float shadow_lift;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -82,6 +83,13 @@ float4 texel(Corner c) : SV_Target {
             col.rgb = pow(saturate(lin), 1.0 / 2.2);
         }
     }
+    // SDR scene only. Raise the toe of the curve without a pedestal at
+    // black or a change to highlights. A common gain keeps hue.
+    if (shadow_lift > 0.0) {
+        float peak = max(0.0, max(col.r, max(col.g, col.b)));
+        float weight = saturate(1.0 - peak / 0.60);
+        col.rgb *= 1.0 + shadow_lift * weight * weight / (peak + 0.025);
+    }
     return col;
 }
 "#;
@@ -100,9 +108,27 @@ pub fn exposure_ev() -> f32 {
     f32::from_bits(EXPOSURE_EV.load(Ordering::Relaxed))
 }
 
-/// Whether a non-zero exposure offset is currently active.
-pub(crate) fn exposure_active() -> bool {
-    exposure_ev().abs() > 1e-4
+/// Shadow lift is an optional SDR presentation adjustment, from 0 to 0.12.
+fn parse_shadow_lift(value: Option<&str>) -> f32 {
+    value.and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| (0.0..=0.12).contains(value))
+        .unwrap_or(0.0)
+}
+
+fn shadow_lift() -> f32 {
+    static LIFT: OnceLock<f32> = OnceLock::new();
+    *LIFT.get_or_init(|| {
+        let lift = parse_shadow_lift(std::env::var("LARP_SHADOW_LIFT").ok().as_deref());
+        if lift > 0.0 {
+            tracing::info!(lift, "presentation: SDR shadow lift enabled");
+        }
+        lift
+    })
+}
+
+/// Whether the base plane needs a draw at matching sizes.
+pub(crate) fn adjustment_active() -> bool {
+    exposure_ev().abs() > 1e-4 || (!crate::hdr::hdr_active() && shadow_lift() > 0.0)
 }
 
 /// Status string for the F10 settings menu.
@@ -175,7 +201,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -382,7 +408,8 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
+        let lift = if hdr || blend { 0.0 } else { shadow_lift() };
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, lift.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
         let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
@@ -417,6 +444,16 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shadow_lift_accepts_only_a_bounded_sdr_adjustment() {
+        for invalid in [None, Some("off"), Some("NaN"), Some("inf"), Some("-0.01"), Some("0.13")] {
+            assert_eq!(parse_shadow_lift(invalid), 0.0);
+        }
+        assert_eq!(parse_shadow_lift(Some(" 0.06 ")), 0.06);
+        assert_eq!(parse_shadow_lift(Some("0.10")), 0.10);
+        assert_eq!(parse_shadow_lift(Some("0.12")), 0.12);
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
